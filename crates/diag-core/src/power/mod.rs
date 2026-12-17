@@ -14,10 +14,22 @@ pub mod sleepstudy;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::model::{EvidenceTier, Incident, IncidentKind, Severity};
+use crate::model::{EvidenceTier, Incident, IncidentKind, Severity, SkippedItem};
 use crate::text::Text;
 pub use powercfg::{LastWake, PowerRequest, SleepCapabilities, SleepModel, WakeTimer};
-pub use sleepstudy::{Offender, SleepSession, SleepStudyReport};
+pub use sleepstudy::{is_sleep_like, Offender, SleepSession, SleepStudyReport};
+
+/// Collection status of one wake/power diagnostic source so JSON and terminal views
+/// distinguish "not collected (needs admin)", "failed", "collected and empty", and "has data".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceStatus {
+    #[default]
+    NotCollected,
+    Failed,
+    Empty,
+    Collected,
+}
 
 /// Raw inputs for the wake analyzer; every field is optional.
 #[derive(Debug, Clone, Default)]
@@ -28,12 +40,28 @@ pub struct WakeInputs {
     pub waketimers: Option<Vec<WakeTimer>>,
     pub wake_armed: Option<Vec<String>>,
     pub lastwake: Option<LastWake>,
+    pub sleepstudy_status: Option<SourceStatus>,
+    pub requests_status: Option<SourceStatus>,
+    pub wake_timers_status: Option<SourceStatus>,
+    pub wake_armed_status: Option<SourceStatus>,
+    pub lastwake_status: Option<SourceStatus>,
+    pub skipped: Vec<SkippedItem>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WakeEventSummary {
+    /// Actual wake timestamp (`WakeTime` from Power-Troubleshooter if valid, else log write time).
     pub time: DateTime<Utc>,
+    /// Event log write timestamp when distinct from `WakeTime`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_time: Option<DateTime<Utc>>,
     pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_timer_owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_timer_context: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -55,28 +83,31 @@ pub struct WakeDiagnosis {
     pub wake_events: Vec<WakeEventSummary>,
     pub notes: Vec<Text>,
     pub sleepstudy_warnings: Vec<String>,
+    #[serde(default)]
+    pub sleepstudy_status: SourceStatus,
+    #[serde(default)]
+    pub requests_status: SourceStatus,
+    #[serde(default)]
+    pub wake_timers_status: SourceStatus,
+    #[serde(default)]
+    pub wake_armed_status: SourceStatus,
+    #[serde(default)]
+    pub lastwake_status: SourceStatus,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<SkippedItem>,
 }
 
 /// DRIPS residency below this (percent) is reported as a low-DRIPS session.
 pub const LOW_DRIPS_THRESHOLD: f64 = 80.0;
 
-fn is_sleep_like(s: &SleepSession) -> bool {
-    match &s.kind {
-        None => true,
-        Some(k) => {
-            let t = k.trim();
-            // Real Windows SleepStudy ScenarioInstance Type enum:
-            // 0 = Active (screen on), 1 = Screen Off, 2 = Sleep / Modern Standby,
-            // 3 = Hibernate, 4 = Shutdown, 5 = Abnormal Shutdown / BugCheck.
-            if matches!(t, "0" | "4" | "5") {
-                return false;
-            }
-            let l = t.to_ascii_lowercase();
-            !(l.contains("active") && !l.contains("inactive"))
-                && !l.contains("screen on")
-                && !l.contains("shutdown")
-                && !l.contains("abnormal")
-        }
+fn derive_status<T>(explicit: Option<SourceStatus>, data: Option<&[T]>) -> SourceStatus {
+    if let Some(st) = explicit {
+        return st;
+    }
+    match data {
+        None => SourceStatus::NotCollected,
+        Some([]) => SourceStatus::Empty,
+        Some(_) => SourceStatus::Collected,
     }
 }
 
@@ -108,6 +139,7 @@ pub fn analyze_wake(
             occurrence_times: Vec::new(),
             snapshot: true,
             tier,
+            source_host: None,
         });
     };
 
@@ -115,13 +147,14 @@ pub fn analyze_wake(
         (Vec::new(), 0, Vec::new(), Vec::new());
     if let Some(ss) = &inputs.sleepstudy {
         ss_warn = ss.warnings.clone();
-        top = ss.top_offenders.clone();
+        // Aggregate strictly over sleep-like sessions so Active/Shutdown blockers never leak in.
+        top = sleepstudy::aggregate_sleep_sessions(&ss.sessions);
         for s in ss.sessions.iter().filter(|s| is_sleep_like(s)) {
             sessions_analyzed += 1;
-            let drips_low = s
-                .drips_percent
-                .map(|d| d < LOW_DRIPS_THRESHOLD)
-                .unwrap_or(false);
+            let drips_low = sleep_model != SleepModel::S3
+                && s.drips_percent
+                    .map(|d| d < LOW_DRIPS_THRESHOLD)
+                    .unwrap_or(false);
             if drips_low {
                 low.push(s.clone());
             }
@@ -136,6 +169,7 @@ pub fn analyze_wake(
                     duration_secs: s.duration_secs,
                     drain_rate_percent_per_hour: s.drain_rate_percent_per_hour,
                     top_offender: top_off.clone(),
+                    sleep_model,
                 },
                 if drips_low {
                     Severity::Warning
@@ -175,6 +209,7 @@ pub fn analyze_wake(
                 category: r.category.clone(),
                 requester_type: r.requester_type.clone(),
                 name: r.name.clone(),
+                sleep_model,
             },
             Severity::Info,
             Text::new(
@@ -240,13 +275,55 @@ pub fn analyze_wake(
     let wake_events: Vec<WakeEventSummary> = incidents
         .iter()
         .filter_map(|i| match &i.kind {
-            IncidentKind::Wake { source, .. } => Some(WakeEventSummary {
-                time: i.time,
-                source: source.clone().unwrap_or_else(|| "unknown".into()),
-            }),
+            IncidentKind::Wake {
+                source,
+                wake_time,
+                wake_source_type,
+                wake_timer_owner,
+                wake_timer_context,
+                ..
+            } => {
+                let actual_time = wake_time
+                    .as_deref()
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.with_timezone(&Utc));
+                let (time, recorded_time) = match actual_time {
+                    Some(wt) if (wt - i.time).num_seconds().abs() > 1 => (wt, Some(i.time)),
+                    Some(wt) => (wt, None),
+                    None => (i.time, None),
+                };
+                Some(WakeEventSummary {
+                    time,
+                    recorded_time,
+                    source: source
+                        .clone()
+                        .or_else(|| wake_timer_owner.clone())
+                        .or_else(|| wake_source_type.clone())
+                        .unwrap_or_else(|| "unknown".into()),
+                    source_type: wake_source_type.clone(),
+                    wake_timer_owner: wake_timer_owner.clone(),
+                    wake_timer_context: wake_timer_context.clone(),
+                })
+            }
             _ => None,
         })
         .collect();
+
+    let sleepstudy_status = inputs
+        .sleepstudy_status
+        .unwrap_or(match &inputs.sleepstudy {
+            None => SourceStatus::NotCollected,
+            Some(ss) if ss.sessions.is_empty() => SourceStatus::Empty,
+            Some(_) => SourceStatus::Collected,
+        });
+    let requests_status = derive_status(inputs.requests_status, inputs.requests.as_deref());
+    let wake_timers_status = derive_status(inputs.wake_timers_status, inputs.waketimers.as_deref());
+    let wake_armed_status = derive_status(inputs.wake_armed_status, inputs.wake_armed.as_deref());
+    let lastwake_status = inputs.lastwake_status.unwrap_or(match &inputs.lastwake {
+        None => SourceStatus::NotCollected,
+        Some(lw) if lw.is_unhelpful() => SourceStatus::Empty,
+        Some(_) => SourceStatus::Collected,
+    });
 
     (
         WakeDiagnosis {
@@ -263,6 +340,12 @@ pub fn analyze_wake(
             wake_events,
             notes,
             sleepstudy_warnings: ss_warn,
+            sleepstudy_status,
+            requests_status,
+            wake_timers_status,
+            wake_armed_status,
+            lastwake_status,
+            skipped: inputs.skipped.clone(),
         },
         snap,
     )

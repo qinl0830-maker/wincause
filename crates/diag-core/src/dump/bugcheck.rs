@@ -210,6 +210,12 @@ pub fn normalize(code: u32) -> u32 {
     }
 }
 
+/// True for Microsoft-documented live kernel dump codes that do NOT trigger a blue screen
+/// reboot (`0x117 VIDEO_TDR_TIMEOUT_DETECTED` and `0x141 VIDEO_ENGINE_TIMEOUT_DETECTED`).
+pub fn is_live_dump_code(code: u32) -> bool {
+    matches!(normalize(code), 0x117 | 0x141)
+}
+
 pub fn lookup(code: u32) -> Option<&'static BugCheckInfo> {
     let c = normalize(code);
     TABLE.iter().find(|i| i.code == c)

@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Bumped whenever the set or order of passes changes.
-pub const ENGINE_VERSION: &str = "redact-2";
+pub const ENGINE_VERSION: &str = "redact-3";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -88,7 +88,7 @@ pub struct RedactionContext {
 /// specific: a bare `SESSION` would catch `SESSIONNAME=Console` on Windows and
 /// then redact the word "Console" everywhere.
 static SENSITIVE_KEY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(TOKEN|SECRET|PASSWORD|PASSWD|(^|_)PWD$|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIAL|AUTH_?(TOKEN|KEY)|AUTHORIZATION|SESSION_?(ID|KEY|TOKEN)|COOKIE|CONNECTION_?STRING)").unwrap()
+    Regex::new(r"(?i)(TOKEN|SECRET|PASSWORD|PASSWD|(^|_)PWD$|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIAL|AUTH_?(TOKEN|KEY|SECRET)|AUTHORIZATION|SESSION_?(ID|KEY|TOKEN)|COOKIE|CONNECTION_?STRING)").unwrap()
 });
 
 static VERSION_ONLY: LazyLock<Regex> =
@@ -102,20 +102,56 @@ pub fn is_version_only(s: &str) -> bool {
 static PLACEHOLDER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"<[A-Z][A-Z0-9_]*_\d+>").unwrap());
 
-/// Secret env values are replaced without word boundaries, so they must look like
-/// real secrets (long, not a plain word) to avoid shredding ordinary text.
+const ENV_SECRET_STOPWORDS: &[&str] = &[
+    "user", "console", "true", "false", "null", "none", "default", "unknown", "local", "system",
+    "yes", "no", "on", "off",
+];
+
+/// For explicitly sensitive environment variable names (`DB_PASSWORD`, `API_KEY`, etc.),
+/// keep even short non-trivial values (e.g. `abc123`) while excluding tiny or common
+/// sentinel words (`user`, `true`, `none`) that would shred ordinary report prose.
 fn plausible_secret(v: &str) -> bool {
     let n = v.chars().count();
-    let classes = [
-        v.chars().any(|c| c.is_ascii_lowercase()),
-        v.chars().any(|c| c.is_ascii_uppercase()),
-        v.chars().any(|c| c.is_ascii_digit()),
-        v.chars().any(|c| !c.is_alphanumeric()),
-    ]
-    .iter()
-    .filter(|x| **x)
-    .count();
-    n >= 8 && (classes >= 2 || n >= 20)
+    if n < 4 {
+        return false;
+    }
+    !ENV_SECRET_STOPWORDS.contains(&v.to_ascii_lowercase().as_str())
+}
+
+fn is_sole_placeholder(s: &str) -> bool {
+    let t = s.trim();
+    PLACEHOLDER
+        .find(t)
+        .map(|m| m.start() == 0 && m.end() == t.len())
+        .unwrap_or(false)
+}
+
+fn is_bare_auth_scheme(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "bearer"
+            | "basic"
+            | "digest"
+            | "token"
+            | "apikey"
+            | "oauth"
+            | "ntlm"
+            | "negotiate"
+            | "aws4-hmac-sha256"
+    )
+}
+
+fn is_redacted_secret_value(s: &str) -> bool {
+    if is_sole_placeholder(s) {
+        return true;
+    }
+    let mut parts = s.split_whitespace();
+    if let (Some(scheme), Some(rest), None) = (parts.next(), parts.next(), parts.next()) {
+        if is_bare_auth_scheme(scheme) && is_sole_placeholder(rest) {
+            return true;
+        }
+    }
+    false
 }
 
 impl RedactionContext {
@@ -228,7 +264,24 @@ pub struct PreviewRow {
 // ---------------------------------------------------------------------------
 
 static URL_CREDS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?-u:\b)((?:https?|ftps?|socks[45]?h?|ldap|smtp|imap|pop3|postgres(?:ql)?|mysql|redis|amqp|mongodb(?:\+srv)?)://)([^/\s]+:[^/\s]+)@").unwrap()
+    Regex::new(r"(?i)(?-u:\b)((?:https?|ftps?|socks[45]?h?|ldap|smtp|imap|pop3|postgres(?:ql)?|mysql|redis|amqp|mongodb(?:\+srv)?)://)([^/\s@]+)@").unwrap()
+});
+static XML_SECRET: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)<([A-Za-z0-9_]*?(?:Password|Passwd|Secret|Token|ApiKey|AccessKey|PrivateKey|Credential|ConnectionString|AuthToken|SessionKey|SessionToken|Cookie)[A-Za-z0-9_]*)(?:\s[^>]*)?>([^<\r\n]+)</([A-Za-z0-9_]+)>").unwrap()
+});
+static AUTH_DIGEST: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)(?-u:\b)(?:Proxy-)?Authorization"?\s*[:=]\s*(?:"(Digest|OAuth|AWS4-HMAC-SHA256|Negotiate|NTLM)\s+((?:[^"\\]|\\.)+)"|(Digest|OAuth|AWS4-HMAC-SHA256|Negotiate|NTLM)\s+([^\r\n}\]]+))"#).unwrap()
+});
+static AUTH_SCHEME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)(?-u:\b)(?:Proxy-)?Authorization"?\s*[:=]\s*"?(?:Bearer|Basic|Token|ApiKey)\s+([^\s"',;}\]\r\n]{2,})"#).unwrap()
+});
+static SECRET_ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)(?-u:\b)([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIALS?|AUTH_?(?:TOKEN|KEY|SECRET)|AUTHORIZATION|SESSION_?(?:ID|KEY|TOKEN)|COOKIE|CONNECTION_?STRING)[A-Z0-9_]*)"?\s*[:=]\s*("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s"',;}\]\r\n]+)"#).unwrap()
+});
+static BEARER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(?-u:\b)Bearer\s+([A-Za-z0-9\-_.=+/]{12,})").unwrap());
+static BARE_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?-u:\b)(?:gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{16,}|sk-(?:proj-|svcacct-|ant-api\d+-|live-|test-)?[A-Za-z0-9\-_]{12,}|sk_(?:live|test)_[A-Za-z0-9]{12,}|pk_(?:live|test)_[A-Za-z0-9]{12,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z\-_]{25,}|xox[baprs]-[0-9A-Za-z\-]{10,}|glpat-[A-Za-z0-9\-_]{16,}|hf_[A-Za-z0-9]{16,}|eyJ[A-Za-z0-9\-_]{8,}\.eyJ[A-Za-z0-9\-_]{8,}\.[A-Za-z0-9\-_]{8,})(?-u:\b)").unwrap()
 });
 static EMAIL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?-u:\b)[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}(?-u:\b)").unwrap()
@@ -238,8 +291,12 @@ static PROFILE_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
 });
 static ONEDRIVE_ORG: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?i)(OneDrive\s*-\s*)([^\\/"'<>\r\n]+)"#).unwrap());
-static UNC: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?:\\{4}|\\{2})([^\s\\/:"'<>|?*]{1,63})(?:\\{2}|\\)"#).unwrap());
+static EXTENDED_UNC: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)(?:\\{4}|\\{2})\?(?:\\{2}|\\)UNC(?:\\{2}|\\)([^\s\\/:"'<>|?*]{1,63})((?:(?:\\{2}|\\)[^\s\\/:"'<>|?*]{1,128})*)"#).unwrap()
+});
+static UNC: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?:\\{4}|\\{2})([^\s\\/:"'<>|?*]{1,63})((?:(?:\\{2}|\\)[^\s\\/:"'<>|?*]{1,128})+|(?:\\{2}|\\))"#).unwrap()
+});
 static XML_COMPUTER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"<Computer>([^<]+)</Computer>").unwrap());
 static COMPUTER_LINE: LazyLock<Regex> = LazyLock::new(|| {
@@ -251,7 +308,7 @@ static INTERNAL_FQDN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?-u:\b)[a-z0-9][a-z0-9\-]*(?:\.[a-z0-9][a-z0-9\-]*)*\.(?:local|lan|corp|home|internal|intranet|localdomain)(?-u:\b)").unwrap()
 });
 static SID: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?-u:\b)S-1-5-21-\d+-\d+-\d+(?:-\d+)?(?-u:\b)").unwrap());
+    LazyLock::new(|| Regex::new(r"(?-u:\b)S-1-(?:5-21|12-1)(?:-\d+){3,}(?-u:\b)").unwrap());
 static MAC: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?-u:\b)[0-9a-f]{2}(?:([:\-])[0-9a-f]{2})(?:[:\-][0-9a-f]{2}){4}(?-u:\b)")
         .unwrap()
@@ -263,22 +320,34 @@ static IPV4: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?-u:\b)(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?-u:\b)").unwrap()
 });
 static VERSION_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(?:(?-u:\b)(?:[a-z_]*version|ver\.?|v)|版本)"?\s*[:：=#]?\s*"?\s*$"#).unwrap()
+    Regex::new(r#"(?i)(?:(?-u:\b)(?:[a-z_]*version|ver\.?|v|build)|版本)"?\s*[:：=#]?\s*"?\s*$"#)
+        .unwrap()
 });
 static DEVICE_INSTANCE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(?-u:\b)((?:USB|HID|PCI|BTHENUM|BTHLEDEVICE|BTHLE|BTH|SWD|HDAUDIO|DISPLAY|SCSI|USBSTOR|STORAGE|NVME)\\{1,2}[^\\\s"'<>]+\\{1,2})([^\\\s"'<>)\]]+)"#).unwrap()
+    Regex::new(r#"(?i)(?-u:\b)((?:USB|HID|PCI|BTHENUM|BTHLEDEVICE|BTHLE|BTH|SWD|HDAUDIO|DISPLAY|SCSI|USBSTOR|STORAGE|NVME|ACPI|ROOT)\\{1,2}[^\\\s"'<>]+\\{1,2})([^\\\s"'<>)\]]+)"#).unwrap()
+});
+static XML_SERIAL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)<([A-Za-z0-9_]*?(?:Serial(?:Number|No)?|AssetTag|ServiceTag|MachineGuid))(?:\s[^>]*)?>([^<\r\n]+)</([A-Za-z0-9_]+)>").unwrap()
 });
 static SERIAL_KV: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)((?-u:\b)(?:serial\s*(?:number|no\.?|#)?|serialnumber|baseboardserial(?:number)?|systemserial(?:number)?|bios\s*serial(?:\s*number)?|chassis\s*serial(?:\s*number)?|disk\s*serial(?:\s*number)?|service\s*tag|asset\s*tag|machineguid|s/n|sn|uuid)"?\s*[:=]\s*"?|(?-u:\b)volume\s+serial\s+number\s+is\s+|序列号\s*[:：=]\s*"?)([A-Za-z0-9][A-Za-z0-9\-_.]{3,63})"#).unwrap()
+    Regex::new(r#"(?i)((?-u:\b)(?:serial\s*(?:number|no\.?|#)?|serialnumber|baseboardserial(?:number)?|systemserial(?:number)?|bios\s*serial(?:\s*number)?|chassis\s*serial(?:\s*number)?|disk\s*serial(?:\s*number)?|service\s*tag|asset\s*tag|machineguid|s/n|sn|uuid)"?\s*[:=]\s*|(?-u:\b)volume\s+serial\s+number\s+is\s+|序列号\s*[:：=]\s*)("[^"\r\n]{3,64}"|'[^'\r\n]{3,64}'|[A-Za-z0-9][A-Za-z0-9\-_.]{1,63}(?: [A-Za-z\-_.]*[0-9][A-Za-z0-9\-_.]*)*)"#).unwrap()
 });
-static SECRET_ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(?-u:\b)([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIALS?|AUTH_?(?:TOKEN|KEY|SECRET)|AUTHORIZATION|SESSION_?(?:ID|KEY|TOKEN)|COOKIE)[A-Z0-9_]*)"?\s*[:=]\s*("[^"]*"|'[^']*'|[^\s"',;}\]]+)"#).unwrap()
-});
-static BEARER: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)(?-u:\b)Bearer\s+([A-Za-z0-9\-_.=+/]{16,})").unwrap());
-static AUTH_SCHEME: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(?-u:\b)(?:Proxy-)?Authorization"?\s*[:=]\s*"?(?:Bearer|Basic|Digest)\s+([A-Za-z0-9\-_.=+/]{8,})"#).unwrap()
-});
+
+const UNC_SKIP_HOSTS: &[&str] = &[
+    "device",
+    "globalroot",
+    "localhost",
+    "wsl$",
+    "wsl.localhost",
+    "tsclient",
+    "?",
+    ".",
+];
+
+const UNC_SAFE_SEGMENTS: &[&str] = &[
+    "public", "share", "shared", "drivers", "logs", "ipc$", "admin$", "c$", "d$", "sysvol",
+    "netlogon", "print$",
+];
 
 const PROFILE_ALLOW: &[&str] = &[
     "public",
@@ -392,10 +461,6 @@ fn ipv6_at(s: &str, m: regex::Match) -> Option<Range<usize>> {
     let addr = trimmed.split('%').next().unwrap_or(trimmed);
     let parsed: Ipv6Addr = addr.parse().ok()?;
     if parsed.is_loopback() || parsed.is_unspecified() {
-        return None;
-    }
-    let groups = addr.split(':').filter(|g| !g.is_empty()).count();
-    if groups < 2 {
         return None;
     }
     Some(m.start()..m.start() + trimmed.len())
@@ -542,40 +607,88 @@ impl Redactor {
             }
             let start = r.end;
             let rest = &s[start..];
-            // First check known usernames (longest first) so spaced names like "John Doe"
-            // at end of string are matched intact before whitespace splitting.
-            let mut known_users = self.ctx.usernames.clone();
-            known_users.sort_by_key(|u| std::cmp::Reverse(u.len()));
-            let known_match = known_users.iter().find_map(|u| {
-                if u.is_empty() || rest.len() < u.len() {
-                    return None;
+
+            // Detect whether this profile path started inside quotes (e.g. `"C:\Users\Zhao Ming"`).
+            let before = &s[..r.start];
+            let line_before = before
+                .rsplit_once(['\n', '\r'])
+                .map(|(_, tail)| tail)
+                .unwrap_or(before);
+            let quote_char = line_before.rfind(['"', '\'']).and_then(|qi| {
+                let between = &line_before[qi + 1..];
+                // Only treat as enclosing quote if everything between quote and `\Users\`
+                // looks like a drive/namespace prefix without whitespace.
+                if between.len() <= 16 && !between.chars().any(char::is_whitespace) {
+                    line_before[qi..].chars().next()
+                } else {
+                    None
                 }
-                let prefix = rest.get(..u.len())?;
-                if !prefix.eq_ignore_ascii_case(u) {
-                    return None;
-                }
-                let next = rest[u.len()..].chars().next();
-                let ok_end = match next {
-                    None => true,
-                    Some(c) if u.is_ascii() => !c.is_ascii_alphanumeric(),
-                    Some(_) => true,
-                };
-                ok_end.then_some(prefix)
             });
-            let name = if let Some(km) = known_match {
-                km
+
+            let stop = rest
+                .find(|c: char| {
+                    matches!(
+                        c,
+                        '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\r' | '\n' | '\t'
+                    ) || quote_char == Some(c)
+                })
+                .unwrap_or(rest.len());
+            let terminated_by_sep = rest[stop..].starts_with(['\\', '/']);
+            let terminated_by_quote = quote_char
+                .map(|q| rest[stop..].starts_with(q))
+                .unwrap_or(false);
+
+            let name = if terminated_by_sep || terminated_by_quote {
+                // Full path component bounded by a subdirectory separator or closing quote.
+                // Never truncate to a shorter known-username prefix (e.g. `Li` vs `Li Ming`
+                // or `小明` vs `小明王`).
+                &rest[..stop]
             } else {
-                let stop = rest
-                    .find([
-                        '\\', '/', ':', '*', '?', '"', '<', '>', '|', '\r', '\n', '\t',
-                    ])
-                    .unwrap_or(rest.len());
-                let terminated = rest[stop..].starts_with(['\\', '/']);
-                let mut n = &rest[..stop];
-                if !terminated {
-                    n = n.split(char::is_whitespace).next().unwrap_or("");
+                // Unquoted, no trailing separator: try known usernames (longest first) with a
+                // clean delimiter boundary so spaced names like `C:\Users\John Doe` stay intact
+                // without splitting longer names like `小明王`.
+                let mut known_users = self.ctx.usernames.clone();
+                known_users.sort_by_key(|u| std::cmp::Reverse(u.len()));
+                let known_match = known_users.iter().find_map(|u| {
+                    if u.is_empty() || rest.len() < u.len() {
+                        return None;
+                    }
+                    let prefix = rest.get(..u.len())?;
+                    if !prefix.eq_ignore_ascii_case(u) {
+                        return None;
+                    }
+                    let next = rest[u.len()..].chars().next();
+                    let ok_end = match next {
+                        None => true,
+                        Some(c) => {
+                            c.is_whitespace()
+                                || matches!(
+                                    c,
+                                    '\\' | '/'
+                                        | '.'
+                                        | ','
+                                        | ';'
+                                        | ')'
+                                        | ']'
+                                        | '}'
+                                        | '"'
+                                        | '\''
+                                        | ':'
+                                        | '，'
+                                        | '。'
+                                        | '；'
+                                        | '）'
+                                )
+                        }
+                    };
+                    ok_end.then_some(prefix)
+                });
+                if let Some(km) = known_match {
+                    km
+                } else {
+                    let n = rest[..stop].split(char::is_whitespace).next().unwrap_or("");
+                    n.trim_end_matches(['.', ',', ';', ')', '\'', '，', '。', '；', '）'])
                 }
-                n.trim_end_matches(['.', ',', ';', ')', '\''])
             };
             if name.is_empty()
                 || name.starts_with('<')
@@ -597,6 +710,45 @@ impl Redactor {
         }
         out.push_str(&s[last..]);
         out
+    }
+
+    fn redact_unc_tail(&mut self, tail: &str) -> String {
+        // Walk separator + segment pairs, preserving safe share names and diagnostic binaries
+        // while redacting custom share/directory names (e.g. `\共享\项目`).
+        let mut res = String::with_capacity(tail.len());
+        let mut i = 0;
+        let bytes = tail.as_bytes();
+        while i < bytes.len() {
+            let sep_start = i;
+            while i < bytes.len() && bytes[i] == b'\\' {
+                i += 1;
+            }
+            res.push_str(&tail[sep_start..i]);
+            let seg_start = i;
+            while i < bytes.len() && bytes[i] != b'\\' {
+                i += 1;
+            }
+            let seg = &tail[seg_start..i];
+            if seg.is_empty() {
+                continue;
+            }
+            let low = seg.to_ascii_lowercase();
+            let keep = seg.starts_with('<')
+                || UNC_SAFE_SEGMENTS.contains(&low.as_str())
+                || low.ends_with(".exe")
+                || low.ends_with(".dll")
+                || low.ends_with(".sys")
+                || low.ends_with(".dmp")
+                || low.ends_with(".evtx")
+                || low.ends_with(".log")
+                || low.ends_with(".etl");
+            if keep {
+                res.push_str(seg);
+            } else {
+                res.push_str(&self.placeholder(Category::Domain, seg));
+            }
+        }
+        res
     }
 
     fn pass_literals(&mut self, s: &str) -> String {
@@ -640,13 +792,75 @@ impl Redactor {
     }
 
     /// Redact one string.
+    ///
+    /// Credential/secret passes run FIRST so an embedded IP/email/username inside a secret
+    /// (e.g. `password="prefix-10.23.45.67-suffix"`) cannot partially replace the value and
+    /// shield the surrounding secret from full removal.
     pub fn redact(&mut self, input: &str) -> String {
-        let mut s = self.apply(input, &URL_CREDS, |me, _, c| {
+        let mut s = self.apply(input, &AUTH_DIGEST, |me, _, c| {
+            let g = c.get(2).or_else(|| c.get(4))?;
+            let v = g.as_str().trim();
+            if v.is_empty() || is_sole_placeholder(v) {
+                return None;
+            }
+            Some((g.range(), me.placeholder(Category::Secret, v)))
+        });
+        s = self.apply(&s, &XML_SECRET, |me, _, c| {
+            let open = c.get(1)?.as_str();
+            let val = c.get(2)?;
+            let close = c.get(3)?.as_str();
+            if !open.eq_ignore_ascii_case(close) {
+                return None;
+            }
+            let t = val.as_str().trim();
+            if t.is_empty() || is_redacted_secret_value(t) {
+                return None;
+            }
+            Some((val.range(), me.placeholder(Category::Secret, t)))
+        });
+        s = self.apply(&s, &SECRET_ASSIGN, |me, _, c| {
             let g = c.get(2)?;
-            if g.as_str().starts_with('<') {
+            let raw = g.as_str();
+            let quoted = (raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2)
+                || (raw.starts_with('\'') && raw.ends_with('\'') && raw.len() >= 2);
+            let inner = if quoted { &raw[1..raw.len() - 1] } else { raw };
+            if inner.is_empty()
+                || is_redacted_secret_value(inner)
+                || (!quoted && is_bare_auth_scheme(inner))
+            {
+                return None;
+            }
+            let range = if quoted {
+                (g.start() + 1)..(g.end() - 1)
+            } else {
+                g.range()
+            };
+            Some((range, me.placeholder(Category::Secret, inner)))
+        });
+        s = self.apply(&s, &AUTH_SCHEME, |me, _, c| {
+            let g = c.get(1)?;
+            if is_sole_placeholder(g.as_str()) {
                 return None;
             }
             Some((g.range(), me.placeholder(Category::Secret, g.as_str())))
+        });
+        s = self.apply(&s, &URL_CREDS, |me, _, c| {
+            let g = c.get(2)?;
+            if is_sole_placeholder(g.as_str()) {
+                return None;
+            }
+            Some((g.range(), me.placeholder(Category::Secret, g.as_str())))
+        });
+        s = self.apply(&s, &BEARER, |me, _, c| {
+            let g = c.get(1)?;
+            if is_sole_placeholder(g.as_str()) {
+                return None;
+            }
+            Some((g.range(), me.placeholder(Category::Secret, g.as_str())))
+        });
+        s = self.apply(&s, &BARE_TOKEN, |me, _, c| {
+            let m = c.get(0)?;
+            Some((m.range(), me.placeholder(Category::Secret, m.as_str())))
         });
         s = self.apply(&s, &EMAIL, |me, _, c| {
             let m = c.get(0)?;
@@ -662,6 +876,21 @@ impl Redactor {
             }
             Some((g.range(), me.placeholder(Category::Domain, org)))
         });
+        s = self.apply(&s, &EXTENDED_UNC, |me, _, c| {
+            let host = c.get(1)?;
+            let tail = c.get(2).map(|m| m.as_str()).unwrap_or("");
+            let whole_start = host.start();
+            let whole_end = c.get(0)?.end();
+            let host_rep = if host.as_str().starts_with('<')
+                || UNC_SKIP_HOSTS.contains(&host.as_str().to_lowercase().as_str())
+            {
+                host.as_str().to_string()
+            } else {
+                me.placeholder(Category::Hostname, host.as_str())
+            };
+            let tail_rep = me.redact_unc_tail(tail);
+            Some((whole_start..whole_end, format!("{host_rep}{tail_rep}")))
+        });
         s = self.apply(&s, &UNC, |me, s, c| {
             // A UNC path starts a token; `C:\\Users\\` (JSON-escaped) must not match.
             let prev = s[..c.get(0)?.start()].chars().next_back();
@@ -671,26 +900,18 @@ impl Redactor {
             {
                 return None;
             }
-            let g = c.get(1)?;
-            if g.as_str().starts_with('<') {
+            let host = c.get(1)?;
+            let l = host.as_str().to_lowercase();
+            if host.as_str().starts_with('<') || UNC_SKIP_HOSTS.contains(&l.as_str()) {
                 return None;
             }
-            let l = g.as_str().to_lowercase();
-            if [
-                "device",
-                "globalroot",
-                "localhost",
-                "wsl$",
-                "wsl.localhost",
-                "tsclient",
-                "?",
-                ".",
-            ]
-            .contains(&l.as_str())
-            {
-                return None;
-            }
-            Some((g.range(), me.placeholder(Category::Hostname, g.as_str())))
+            let tail = c.get(2).map(|m| m.as_str()).unwrap_or("");
+            let host_rep = me.placeholder(Category::Hostname, host.as_str());
+            let tail_rep = me.redact_unc_tail(tail);
+            Some((
+                host.start()..c.get(0)?.end(),
+                format!("{host_rep}{tail_rep}"),
+            ))
         });
         for re in [&*XML_COMPUTER, &*COMPUTER_LINE] {
             s = self.apply(&s, re, |me, _, c| {
@@ -737,49 +958,51 @@ impl Redactor {
         s = self.apply(&s, &DEVICE_INSTANCE, |me, _, c| {
             let g = c.get(2)?;
             let v = g.as_str();
-            if v.len() < 4
+            if v.len() < 3
                 || v.starts_with('<')
-                || !(v.contains('&') || v.chars().any(|ch| ch.is_ascii_digit()))
+                || SERIAL_ALLOW.contains(&v.to_lowercase().as_str())
             {
                 return None;
             }
             Some((g.range(), me.placeholder(Category::DeviceId, v)))
         });
-        s = self.apply(&s, &SERIAL_KV, |me, _, c| {
-            let g = c.get(2)?;
-            let v = g.as_str();
-            if v.starts_with('<') || SERIAL_ALLOW.contains(&v.to_lowercase().as_str()) {
+        s = self.apply(&s, &XML_SERIAL, |me, _, c| {
+            let open = c.get(1)?.as_str();
+            let val = c.get(2)?;
+            let close = c.get(3)?.as_str();
+            if !open.eq_ignore_ascii_case(close) {
                 return None;
             }
-            Some((g.range(), me.placeholder(Category::Serial, v)))
-        });
-        s = self.apply(&s, &AUTH_SCHEME, |me, _, c| {
-            let g = c.get(1)?;
-            if g.as_str().starts_with('<') {
-                return None;
-            }
-            Some((g.range(), me.placeholder(Category::Secret, g.as_str())))
-        });
-        s = self.apply(&s, &BEARER, |me, _, c| {
-            let g = c.get(1)?;
-            if g.as_str().starts_with('<') {
-                return None;
-            }
-            Some((g.range(), me.placeholder(Category::Secret, g.as_str())))
-        });
-        s = self.apply(&s, &SECRET_ASSIGN, |me, _, c| {
-            let g = c.get(2)?;
-            let v = g.as_str().trim_matches(['"', '\'']);
-            if v.is_empty()
-                || v.starts_with('<')
-                || v.eq_ignore_ascii_case("bearer")
-                || v.eq_ignore_ascii_case("basic")
-                || v.eq_ignore_ascii_case("digest")
-                || v.eq_ignore_ascii_case("token")
+            let t = val.as_str().trim();
+            if t.len() < 3
+                || is_sole_placeholder(t)
+                || SERIAL_ALLOW.contains(&t.to_lowercase().as_str())
+                || t.to_ascii_lowercase().starts_with("to be filled")
             {
                 return None;
             }
-            Some((g.range(), me.placeholder(Category::Secret, g.as_str())))
+            Some((val.range(), me.placeholder(Category::Serial, t)))
+        });
+        s = self.apply(&s, &SERIAL_KV, |me, _, c| {
+            let g = c.get(2)?;
+            let raw = g.as_str();
+            let quoted = (raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2)
+                || (raw.starts_with('\'') && raw.ends_with('\'') && raw.len() >= 2);
+            let inner = if quoted { &raw[1..raw.len() - 1] } else { raw };
+            let trimmed = inner.trim();
+            if trimmed.len() < 4
+                || is_sole_placeholder(trimmed)
+                || SERIAL_ALLOW.contains(&trimmed.to_lowercase().as_str())
+                || trimmed.to_ascii_lowercase().starts_with("to be filled")
+            {
+                return None;
+            }
+            let range = if quoted {
+                (g.start() + 1)..(g.end() - 1)
+            } else {
+                g.range()
+            };
+            Some((range, me.placeholder(Category::Serial, trimmed)))
         });
         s
     }
@@ -899,21 +1122,102 @@ impl Redactor {
             }
             if URL_CREDS.captures_iter(out).any(|c| {
                 c.get(2)
-                    .map(|m| !m.as_str().starts_with('<'))
+                    .map(|m| !is_sole_placeholder(m.as_str()))
                     .unwrap_or(false)
             }) {
                 note("secret");
             }
-            if AUTH_SCHEME.captures_iter(out).any(|c| {
+            if AUTH_DIGEST.captures_iter(out).any(|c| {
+                c.get(2)
+                    .or_else(|| c.get(4))
+                    .map(|m| !is_sole_placeholder(m.as_str()))
+                    .unwrap_or(false)
+            }) || AUTH_SCHEME.captures_iter(out).any(|c| {
                 c.get(1)
-                    .map(|m| !m.as_str().starts_with('<'))
+                    .map(|m| !is_sole_placeholder(m.as_str()))
                     .unwrap_or(false)
             }) || BEARER.captures_iter(out).any(|c| {
                 c.get(1)
-                    .map(|m| !m.as_str().starts_with('<'))
+                    .map(|m| !is_sole_placeholder(m.as_str()))
+                    .unwrap_or(false)
+            }) || BARE_TOKEN.is_match(out)
+                || XML_SECRET
+                    .captures_iter(out)
+                    .any(|c| match (c.get(1), c.get(2), c.get(3)) {
+                        (Some(o), Some(v), Some(cl))
+                            if o.as_str().eq_ignore_ascii_case(cl.as_str()) =>
+                        {
+                            let t = v.as_str().trim();
+                            !t.is_empty() && !is_redacted_secret_value(t)
+                        }
+                        _ => false,
+                    })
+                || SECRET_ASSIGN.captures_iter(out).any(|c| {
+                    let Some(g) = c.get(2) else {
+                        return false;
+                    };
+                    let raw = g.as_str();
+                    let quoted = (raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2)
+                        || (raw.starts_with('\'') && raw.ends_with('\'') && raw.len() >= 2);
+                    let inner = if quoted { &raw[1..raw.len() - 1] } else { raw };
+                    !inner.is_empty()
+                        && !is_redacted_secret_value(inner)
+                        && (quoted || !is_bare_auth_scheme(inner))
+                })
+            {
+                note("secret");
+            }
+            if EXTENDED_UNC.captures_iter(out).any(|c| {
+                c.get(1)
+                    .map(|h| {
+                        !is_sole_placeholder(h.as_str())
+                            && !UNC_SKIP_HOSTS.contains(&h.as_str().to_lowercase().as_str())
+                    })
                     .unwrap_or(false)
             }) {
-                note("secret");
+                note("hostname");
+            }
+            if DEVICE_INSTANCE.captures_iter(out).any(|c| {
+                c.get(2)
+                    .map(|v| {
+                        let s = v.as_str();
+                        s.len() >= 3
+                            && !is_sole_placeholder(s)
+                            && !SERIAL_ALLOW.contains(&s.to_lowercase().as_str())
+                    })
+                    .unwrap_or(false)
+            }) {
+                note("device_id");
+            }
+            if XML_SERIAL
+                .captures_iter(out)
+                .any(|c| match (c.get(1), c.get(2), c.get(3)) {
+                    (Some(o), Some(v), Some(cl))
+                        if o.as_str().eq_ignore_ascii_case(cl.as_str()) =>
+                    {
+                        let t = v.as_str().trim();
+                        t.len() >= 3
+                            && !is_sole_placeholder(t)
+                            && !SERIAL_ALLOW.contains(&t.to_lowercase().as_str())
+                            && !t.to_ascii_lowercase().starts_with("to be filled")
+                    }
+                    _ => false,
+                })
+                || SERIAL_KV.captures_iter(out).any(|c| {
+                    let Some(g) = c.get(2) else {
+                        return false;
+                    };
+                    let raw = g.as_str();
+                    let quoted = (raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2)
+                        || (raw.starts_with('\'') && raw.ends_with('\'') && raw.len() >= 2);
+                    let inner = if quoted { &raw[1..raw.len() - 1] } else { raw }.trim();
+                    inner.len() >= 4
+                        && !is_sole_placeholder(inner)
+                        && !SERIAL_ALLOW.contains(&inner.to_lowercase().as_str())
+                        && !inner.to_ascii_lowercase().starts_with("to be filled")
+                })
+            {
+                note("serial");
             }
             if SID.is_match(out) {
                 note("sid");

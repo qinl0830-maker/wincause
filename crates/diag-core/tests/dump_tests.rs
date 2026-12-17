@@ -156,8 +156,8 @@ fn recent_driver_change_boosts_candidate() {
         .unwrap();
     assert!(!p.recently_changed && b.recently_changed);
     assert!(b.score > p.score);
-    assert!(b.confidence > p.confidence);
-    assert!(b.confidence <= Confidence::Medium);
+    // I3: pure raw stack scans keep Low confidence even when recently changed.
+    assert_eq!(b.confidence, Confidence::Low);
     assert!(matches!(
         p.sources[0],
         CandidateSource::StackScan { hits: 2 }
@@ -264,16 +264,111 @@ fn bad_driver_list_offset_keeps_header() {
 }
 
 #[test]
-fn missing_triage_signature_is_a_warning() {
+fn missing_triage_signature_fails_closed_to_header_only() {
     let d = SynthDump {
         write_valid_signature: false,
         ..Default::default()
     }
     .with_typical_drivers();
-    let k = parse_kernel_dump(&d.build()).unwrap();
-    assert!(k.triage.unwrap().valid_signature.is_none());
-    assert!(k.warnings.iter().any(|w| w.contains("validity signature")));
-    assert_eq!(k.drivers.len(), 5, "driver list still self-validates");
+    let a = analyze_dump_bytes("nosig.dmp", &d.build(), &[]).unwrap();
+    assert!(a.dump.triage.as_ref().unwrap().valid_signature.is_none());
+    assert!(a
+        .dump
+        .warnings
+        .iter()
+        .any(|w| w.contains("validity signature")));
+    assert!(
+        a.dump.drivers.is_empty(),
+        "I2: invalid triage signature must not emit drivers"
+    );
+    assert!(
+        a.candidates.is_empty(),
+        "I2: invalid triage signature must not produce candidates"
+    );
+}
+
+#[test]
+fn round2_i2_i3_g4_arm64_pool_bounds_dedup_stack_exact_stem_and_truncation_bytes() {
+    // I2: ARM64 dump skips x64 triage parsing and emits zero module candidates.
+    let mut arm = tdr_dump().build();
+    arm[L::OFF_MACHINE_IMAGE_TYPE..L::OFF_MACHINE_IMAGE_TYPE + 4]
+        .copy_from_slice(&L::MACHINE_ARM64.to_le_bytes());
+    let a_arm = analyze_dump_bytes("arm64.dmp", &arm, &[]).unwrap();
+    assert_eq!(a_arm.dump.header.machine, "arm64");
+    assert!(a_arm.dump.drivers.is_empty());
+    assert!(a_arm.candidates.is_empty());
+
+    // I2: Shrinking StringPoolSize past the last driver's UTF-16 payload rejects the driver table.
+    let mut bad_pool = tdr_dump().build();
+    bad_pool[L::TRIAGE_HEADER_OFFSET + L::T_STRING_POOL_SIZE..][..4]
+        .copy_from_slice(&12u32.to_le_bytes());
+    let a_pool = analyze_dump_bytes("badpool.dmp", &bad_pool, &[]).unwrap();
+    assert!(a_pool.dump.drivers.is_empty());
+    assert!(a_pool.candidates.is_empty());
+
+    // I3: Substring driver name `audio.sys` must NOT boost `audiofilter.sys`, duplicate
+    // stack addresses deduplicate to 1 hit, and pure stack scan never becomes top_candidate.
+    let mut d = SynthDump {
+        bugcheck_code: 0x133,
+        params: [1, 0, 0, 0],
+        ..Default::default()
+    };
+    d.drivers = vec![
+        SynthDriver {
+            name: "kbdhid.sys".into(),
+            base: K + 0x0100_0000,
+            size: 0x0010_0000,
+            timestamp: 1_765_000_000,
+        },
+        SynthDriver {
+            name: "mouhid.sys".into(),
+            base: K + 0x0200_0000,
+            size: 0x0010_0000,
+            timestamp: 1_765_000_000,
+        },
+        SynthDriver {
+            name: "audiofilter.sys".into(),
+            base: K + 0x0500_0000,
+            size: 0x0010_0000,
+            timestamp: 1_765_000_000,
+        },
+    ];
+    d.stack = vec![K + 0x0500_0100, K + 0x0500_0100]; // identical duplicate pointer
+    let a_st = analyze_dump_bytes("stack.dmp", &d.build(), &["audio.sys".into()]).unwrap();
+    assert!(a_st.dump.drivers[0].microsoft_core, "kbdhid.sys is MS core");
+    assert!(a_st.dump.drivers[1].microsoft_core, "mouhid.sys is MS core");
+    let af = a_st
+        .candidates
+        .iter()
+        .find(|c| c.module == "audiofilter.sys")
+        .unwrap();
+    assert!(
+        !af.recently_changed,
+        "substring audio.sys must not match audiofilter.sys"
+    );
+    assert_eq!(af.confidence, Confidence::Low);
+    assert!(matches!(
+        af.sources[0],
+        CandidateSource::StackScan { hits: 1 }
+    ));
+    assert!(
+        a_st.top_candidate().is_none(),
+        "pure StackScanHeuristic must never become top_candidate"
+    );
+
+    // G4: 32 MiB + 1 byte truncation warning prints exact byte counts instead of "32 MiB of 32 MiB".
+    let bytes = tdr_dump().build();
+    let total = 32 * 1024 * 1024 + 1;
+    let a_tr =
+        diag_core::dump::analyze_dump_bytes_with_size("big.dmp", &bytes, total, true, &[]).unwrap();
+    assert!(
+        a_tr.dump
+            .warnings
+            .iter()
+            .any(|w| w.contains(&total.to_string()) && w.contains(&bytes.len().to_string())),
+        "{:?}",
+        a_tr.dump.warnings
+    );
 }
 
 #[test]

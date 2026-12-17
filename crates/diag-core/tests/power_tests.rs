@@ -130,6 +130,7 @@ fn wake_analyzer_on_s0ix_prefers_sleepstudy_and_flags_lastwake() {
         waketimers: Some(parse_waketimers(&read("powercfg", "waketimers.txt"))),
         wake_armed: Some(parse_wake_armed(&read("powercfg", "wake_armed.txt"))),
         lastwake: Some(parse_lastwake(&read("powercfg", "lastwake_empty.txt"))),
+        ..Default::default()
     };
     let now = chrono::DateTime::from_timestamp(1_797_508_800, 0).unwrap();
     let (diag, snaps) = analyze_wake(&inputs, &[], now);
@@ -285,15 +286,122 @@ fn sleepstudy_xml_and_100ns_html_and_integer_active_type() {
     assert_eq!(diag.sessions_analyzed, 1, "Type=0 Active must be excluded");
     assert_eq!(diag.low_drips_sessions.len(), 1);
 
-    // HTML where `LocalSprData` is referenced in a function BEFORE its assignment,
-    // plus DripsTime (time, not %) and 100ns Duration.
-    let tricky_html = r#"<script>
+    // HTML modeled on real Windows 11 `energy.dll.mui`:
+    // Duration in microseconds (3_600_000_000 = 1 h), HW/SW low-power time in 100ns ticks
+    // under Metadata.Values (18_000_000_000 = 30 min -> 50% DRIPS), battery delta = 2000 mWh.
+    let win11_html = r#"<script>
       function check() { if (LocalSprData) { return 1; } }
-      var LocalSprData = {"ScenarioInstances":[{"Type":2,"Duration":36000000000,"HwDripsTime":18000000000}]};
+      var LocalSprData = {
+        "Battery": {"FullChargeCapacity": 50000},
+        "ScenarioInstances": [
+          {
+            "Type": 0,
+            "Duration": 3600000000,
+            "TopBlockers": [{"Name": "ActiveGame.exe", "ActivePercent": 99}]
+          },
+          {
+            "Type": 4,
+            "Duration": 3600000000,
+            "EntryRemainingCapacity": 40000,
+            "ExitRemainingCapacity": 38000,
+            "Metadata": {
+              "Values": [
+                {"Key": "Info.HwLowPowerStateTime", "Value": 18000000000},
+                {"Key": "Info.SwLowPowerStateTime", "Value": 21600000000}
+              ]
+            },
+            "TopBlockers": [{"Name": "Wi-Fi Standby Blocker", "ActivePercent": 45}]
+          },
+          {
+            "Type": 6,
+            "Duration": 7200000000,
+            "TopBlockers": [{"Name": "ShutdownItem", "ActivePercent": 100}]
+          },
+          {
+            "Type": 10,
+            "Duration": 60000000,
+            "TopBlockers": [{"Name": "BugCheckItem", "ActivePercent": 100}]
+          }
+        ]
+      };
     </script>"#;
-    let hr = parse_sleepstudy_html(tricky_html);
+    let hr = parse_sleepstudy_html(win11_html);
     assert_eq!(hr.parse_method, "embedded variable LocalSprData");
-    assert_eq!(hr.sessions.len(), 1);
-    assert!((hr.sessions[0].duration_secs.unwrap() - 3600.0).abs() < 0.01);
-    assert!((hr.sessions[0].drips_percent.unwrap() - 50.0).abs() < 0.01);
+    let standby = &hr.sessions[1];
+    assert!(
+        (standby.duration_secs.unwrap() - 3600.0).abs() < 0.01,
+        "1 h = 3600 s"
+    );
+    assert!((standby.drips_percent.unwrap() - 50.0).abs() < 0.01);
+    assert!((standby.sw_drips_percent.unwrap() - 60.0).abs() < 0.01);
+    assert!((standby.energy_drain_mwh.unwrap() - 2000.0).abs() < 0.01);
+    assert!((standby.drain_rate_percent_per_hour.unwrap() - 4.0).abs() < 0.01);
+    // S14: Active (0), Shutdown (6), Abnormal (10) excluded from top_offenders; Standby (4) included!
+    assert_eq!(hr.top_offenders.len(), 1, "{:?}", hr.top_offenders);
+    assert_eq!(hr.top_offenders[0].name, "Wi-Fi Standby Blocker");
+
+    // S13: XML attribute order must NOT change DRIPS (HwLowPowerStateTime wins over LowPowerStateTime).
+    let xml_a = r#"<?xml version="1.0"?><SleepStudy><ScenarioInstance Type="2" Duration="1000000000" LowPowerStateTime="900000000" HwLowPowerStateTime="500000000"><TopBlockers><TopBlocker Name="NetAdapter"/></TopBlockers></ScenarioInstance></SleepStudy>"#;
+    let xml_b = r#"<?xml version="1.0"?><SleepStudy><ScenarioInstance Type="2" Duration="1000000000" HwLowPowerStateTime="500000000" LowPowerStateTime="900000000"><TopBlockers><TopBlocker Name="NetAdapter"/></TopBlockers></ScenarioInstance></SleepStudy>"#;
+    let ra = diag_core::power::sleepstudy::parse_sleepstudy(xml_a);
+    let rb = diag_core::power::sleepstudy::parse_sleepstudy(xml_b);
+    assert!((ra.sessions[0].drips_percent.unwrap() - 50.0).abs() < 0.01);
+    assert!((rb.sessions[0].drips_percent.unwrap() - 50.0).abs() < 0.01);
+    assert_eq!(ra.sessions[0].offenders[0].name, "NetAdapter");
+
+    // S13: ISO-8601 duration PT30M works and 5_000_000 ticks does not jump to 5,000,000 s.
+    let xml_iso = r#"<?xml version="1.0"?><SleepStudy><ScenarioInstance Type="2" Duration="PT30M" HwDripsPercent="75"/><ScenarioInstance Type="2" Duration="5000000" HwDripsPercent="90"/></SleepStudy>"#;
+    let ri = diag_core::power::sleepstudy::parse_sleepstudy(xml_iso);
+    assert!((ri.sessions[0].duration_secs.unwrap() - 1800.0).abs() < 0.01);
+    assert!((ri.sessions[1].duration_secs.unwrap() - 0.5).abs() < 0.01);
+}
+
+#[test]
+fn round2_i12_and_s11_chinese_powercfg_and_symbol_stack_guards() {
+    // I12: Real Win11 zh-CN powercfg /a, /requests ("执行:"), /waketimers, /lastwake ("USB-123").
+    let a_zh = "此系统上有以下睡眠状态:\n    待机 (S0 低电量空闲) 连接的网络\n此系统上没有以下睡眠状态:\n    待机 (S3)\n";
+    let caps = parse_available_sleep_states(a_zh);
+    assert!(caps.s0_low_power_idle);
+    assert_eq!(caps.s0_network_connected, Some(true));
+
+    let req_zh = "离开模式:\n无。\n\n执行:\n[PROCESS] \\Device\\HarddiskVolume3\\app.exe\n更新中\n\n未知新节:\n[DRIVER] foo.sys\n";
+    let reqs = parse_requests(req_zh);
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].category, "EXECUTION");
+    assert_eq!(reqs[1].category, "UNKNOWN");
+
+    let wt_zh_win11 = "由 [SERVICE] \\Device\\HarddiskVolume3\\svchost.exe (Broker) 设置的计时器在 03:00:00 过期(位于 2026/12/18 上)。\n  原因: Windows 将执行更新。\n";
+    let tms = parse_waketimers(wt_zh_win11);
+    assert_eq!(tms.len(), 1);
+    assert_eq!(
+        tms[0].owner,
+        r"\Device\HarddiskVolume3\svchost.exe (Broker)"
+    );
+    assert_eq!(tms[0].expires.as_deref(), Some("03:00:00 2026/12/18"));
+
+    let lw_dash = "Wake History Count - 1\nWake History [0]\n  Wake Source Count - 1\n  Wake Source [0]\n    Type: Device\n    Friendly Name: USB-123\n";
+    let lw = parse_lastwake(lw_dash);
+    assert!(lw.sources.iter().any(|s| s == "USB-123"), "{lw:?}");
+
+    // S11 / I10: Header-only or bucket-only debugger output stays OfflineQuickCheck/Low;
+    // STACK_TEXT stops on next uppercase field or warning line.
+    let hdr_only = parse_analyze_output("Bugcheck Analysis\nBUGCHECK_CODE: 116\n", "cdb");
+    assert!(!hdr_only.is_verified());
+    assert_eq!(hdr_only.tier, EvidenceTier::OfflineQuickCheck);
+    assert_eq!(hdr_only.confidence, Confidence::Low);
+
+    let bucket_only =
+        parse_analyze_output("BUGCHECK_CODE: 116\nFAILURE_BUCKET_ID: 0x116_TDR\n", "cdb");
+    assert!(!bucket_only.is_verified());
+    assert_eq!(bucket_only.tier, EvidenceTier::OfflineQuickCheck);
+    assert_eq!(bucket_only.confidence, Confidence::Low);
+
+    let stack_warn = parse_analyze_output(
+        "STACK_TEXT:\nfffff800 nt!KeBugCheckEx\n*** WARNING: Unable to verify timestamp\nMODULE_NAME: nvlddmkm\n",
+        "cdb",
+    );
+    assert_eq!(stack_warn.stack.len(), 1);
+    assert!(stack_warn.symbol_warnings);
+    assert_eq!(stack_warn.module_name.as_deref(), Some("nvlddmkm"));
+    assert_eq!(stack_warn.confidence, Confidence::Medium);
 }

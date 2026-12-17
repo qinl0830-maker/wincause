@@ -218,13 +218,19 @@ pub fn render_markdown(b: &DiagnosticBundle, lang: Lang) -> String {
                     )
                 );
             }
-            let list = |s: &mut String, title: &str, ids: &[usize]| {
+            let list = |s: &mut String,
+                        title: &str,
+                        ids: &[usize],
+                        hits: Option<
+                &std::collections::BTreeMap<usize, chrono::DateTime<chrono::Utc>>,
+            >| {
                 if ids.is_empty() {
                     return;
                 }
                 let _ = writeln!(s, "**{title}**\n");
                 for id in ids {
                     if let Some(i) = b.incident(*id) {
+                        let ts = hits.and_then(|h| h.get(id)).copied().unwrap_or(i.time);
                         let rep = if i.repeat_count > 1 {
                             format!(" (x{})", i.repeat_count)
                         } else {
@@ -233,22 +239,35 @@ pub fn render_markdown(b: &DiagnosticBundle, lang: Lang) -> String {
                         let _ = writeln!(
                             s,
                             "- `{}` {}{rep}",
-                            i.time.format("%m-%d %H:%M:%S"),
+                            ts.format("%m-%d %H:%M:%S"),
                             i.summary.get(lang)
                         );
                     }
                 }
                 s.push('\n');
             };
-            list(&mut s, t(lang, "Crash markers", "崩溃标记"), &c.markers);
             list(
                 &mut s,
-                t(
-                    lang,
-                    "Precursors (15 min before)",
-                    "前置事件（崩溃前 15 分钟）",
-                ),
+                t(lang, "Crash markers", "崩溃标记"),
+                &c.markers,
+                None,
+            );
+            let mins = if c.precursor_window_mins > 0 {
+                c.precursor_window_mins
+            } else if c.crash_time_exact {
+                15
+            } else {
+                25
+            };
+            let prec_title = match lang {
+                Lang::En => format!("Precursors ({mins} min before)"),
+                Lang::Zh => format!("前置事件（崩溃前 {mins} 分钟）"),
+            };
+            list(
+                &mut s,
+                &prec_title,
                 &c.precursors,
+                Some(&c.precursor_hit_times),
             );
             list(
                 &mut s,
@@ -258,6 +277,7 @@ pub fn render_markdown(b: &DiagnosticBundle, lang: Lang) -> String {
                     "驱动/更新变更（崩溃前 72 小时）",
                 ),
                 &c.recent_driver_changes,
+                None,
             );
         }
     }
@@ -534,6 +554,22 @@ pub fn render_markdown(b: &DiagnosticBundle, lang: Lang) -> String {
         s.push('\n');
     }
 
+    if !b.warnings.is_empty() {
+        let _ = writeln!(
+            s,
+            "## {}\n",
+            t(
+                lang,
+                "Collection & completeness warnings",
+                "采集与完整性警告"
+            )
+        );
+        for w in &b.warnings {
+            let _ = writeln!(s, "- {w}");
+        }
+        s.push('\n');
+    }
+
     if !b.skipped.is_empty() {
         let _ = writeln!(
             s,
@@ -645,10 +681,11 @@ pub fn render_terminal(b: &DiagnosticBundle, lang: Lang, max_timeline: usize) ->
             );
             for id in c.precursors.iter().chain(c.recent_driver_changes.iter()) {
                 if let Some(i) = b.incident(*id) {
+                    let ts = c.precursor_hit_times.get(id).copied().unwrap_or(i.time);
                     let _ = writeln!(
                         s,
                         "    {} {}",
-                        i.time.format("%m-%d %H:%M"),
+                        ts.format("%m-%d %H:%M"),
                         i.summary.get(lang)
                     );
                 }
@@ -675,6 +712,13 @@ pub fn render_terminal(b: &DiagnosticBundle, lang: Lang, max_timeline: usize) ->
                 i.severity.symbol(),
                 i.summary.get(lang)
             );
+        }
+        s.push('\n');
+    }
+    if !b.warnings.is_empty() {
+        let _ = writeln!(s, "== {} ==", t(lang, "Warnings", "警告"));
+        for w in &b.warnings {
+            let _ = writeln!(s, "! {w}");
         }
         s.push('\n');
     }
@@ -767,13 +811,16 @@ fn redact_bundle(b: &mut DiagnosticBundle, red: &mut Redactor) {
                 app_version,
                 module,
                 module_version,
+                exception_code,
+                fault_offset,
                 app_path,
-                ..
             } => {
                 redact_str(red, app);
                 redact_opt_version(red, app_version);
                 redact_str(red, module);
                 redact_opt_version(red, module_version);
+                redact_opt(red, exception_code);
+                redact_opt(red, fault_offset);
                 redact_opt(red, app_path);
             }
             IncidentKind::AppHang { app } => redact_str(red, app),
@@ -792,14 +839,26 @@ fn redact_bundle(b: &mut DiagnosticBundle, red: &mut Redactor) {
             }
             IncidentKind::ModernStandbyEnter { reason }
             | IncidentKind::ModernStandbyExit { reason } => redact_opt(red, reason),
-            IncidentKind::Wake { source, sleep_time } => {
+            IncidentKind::Wake {
+                source,
+                sleep_time,
+                wake_time,
+                wake_source_type,
+                wake_timer_owner,
+                wake_timer_context,
+            } => {
                 redact_opt(red, source);
                 redact_opt(red, sleep_time);
+                redact_opt(red, wake_time);
+                redact_opt(red, wake_source_type);
+                redact_opt(red, wake_timer_owner);
+                redact_opt(red, wake_timer_context);
             }
             IncidentKind::DriverChange {
                 device,
                 driver,
                 version,
+                ..
             } => {
                 redact_opt(red, device);
                 redact_opt(red, driver);
@@ -811,6 +870,7 @@ fn redact_bundle(b: &mut DiagnosticBundle, red: &mut Redactor) {
                 category,
                 requester_type,
                 name,
+                ..
             } => {
                 redact_str(red, category);
                 redact_str(red, requester_type);
@@ -828,6 +888,7 @@ fn redact_bundle(b: &mut DiagnosticBundle, red: &mut Redactor) {
         }
     }
     for f in &mut b.findings {
+        redact_str(red, &mut f.rule_id);
         redact_text(red, &mut f.title);
         redact_text(red, &mut f.explanation);
         for a in &mut f.actions.en {
@@ -839,11 +900,19 @@ fn redact_bundle(b: &mut DiagnosticBundle, red: &mut Redactor) {
         for e in &mut f.evidence {
             redact_str(red, e);
         }
+        for r in &mut f.references {
+            redact_str(red, r);
+        }
     }
     for d in &mut b.dumps {
         redact_str(red, &mut d.file);
         redact_opt(red, &mut d.dump.header.comment);
         redact_opt(red, &mut d.dump.header.version_user);
+        if let Some(tr) = &mut d.dump.triage {
+            for note in &mut tr.layout_notes {
+                redact_str(red, note);
+            }
+        }
         for drv in &mut d.dump.drivers {
             redact_str(red, &mut drv.name);
         }
@@ -888,10 +957,13 @@ fn redact_bundle(b: &mut DiagnosticBundle, red: &mut Redactor) {
             redact_opt(red, &mut o.kind);
         }
         for r in &mut w.requests {
+            redact_str(red, &mut r.category);
+            redact_str(red, &mut r.requester_type);
             redact_str(red, &mut r.name);
             redact_opt(red, &mut r.detail);
         }
         for tm in &mut w.wake_timers {
+            redact_str(red, &mut tm.owner_type);
             redact_str(red, &mut tm.owner);
             redact_opt(red, &mut tm.expires);
             redact_opt(red, &mut tm.reason);
@@ -906,6 +978,9 @@ fn redact_bundle(b: &mut DiagnosticBundle, red: &mut Redactor) {
         }
         for ev in &mut w.wake_events {
             redact_str(red, &mut ev.source);
+            redact_opt(red, &mut ev.source_type);
+            redact_opt(red, &mut ev.wake_timer_owner);
+            redact_opt(red, &mut ev.wake_timer_context);
         }
         for n in &mut w.notes {
             redact_text(red, n);
@@ -913,6 +988,14 @@ fn redact_bundle(b: &mut DiagnosticBundle, red: &mut Redactor) {
         for wn in &mut w.sleepstudy_warnings {
             redact_str(red, wn);
         }
+        for k in &mut w.skipped {
+            redact_str(red, &mut k.item);
+            redact_text(red, &mut k.reason);
+            redact_text(red, &mut k.how_to);
+        }
+    }
+    for w in &mut b.warnings {
+        redact_str(red, w);
     }
     for k in &mut b.skipped {
         redact_str(red, &mut k.item);
@@ -937,6 +1020,118 @@ fn redact_bundle(b: &mut DiagnosticBundle, red: &mut Redactor) {
     }
 }
 
+/// Paths inside serialized `DiagnosticBundle` JSON that hold strictly program-generated
+/// constants, enum variants, hex addresses, or ISO-8601 timestamps (never user data).
+/// Every OTHER string leaf in the entire JSON tree is audited by `residual_check` with
+/// zero `SCHEMA_WORDS` exemption so even usernames like `system` or `info` cannot leak.
+fn is_fixed_schema_path(path: &str) -> bool {
+    matches!(
+        path,
+        "tool"
+            | "tool_version"
+            | "schema_version"
+            | "generated_at"
+            | "window_start"
+            | "window_end"
+            | "incidents[].time"
+            | "incidents[].occurrence_times[]"
+            | "incidents[].severity"
+            | "incidents[].tier"
+            | "incidents[].kind"
+            | "incidents[].source"
+            | "incidents[].interpretation"
+            | "incidents[].bugcheck_params[]"
+            | "incidents[].params[]"
+            | "findings[].severity"
+            | "findings[].confidence"
+            | "findings[].tier"
+            | "findings[].evidence_tier"
+            | "dumps[].tier"
+            | "dumps[].dump.header.machine"
+            | "dumps[].dump.header.dump_type_name"
+            | "dumps[].dump.header.bugcheck_name"
+            | "dumps[].dump.header.bugcheck_params[]"
+            | "dumps[].dump.header.crash_time"
+            | "dumps[].dump.header.kd_debugger_data_block"
+            | "dumps[].dump.header.ps_loaded_module_list"
+            | "dumps[].dump.header.exception_address"
+            | "dumps[].dump.header.context_rip"
+            | "dumps[].dump.triage.valid_signature"
+            | "dumps[].dump.triage.top_of_stack"
+            | "dumps[].dump.drivers[].base"
+            | "dumps[].dump.drivers[].timestamp_utc"
+            | "dumps[].dump.unloaded[].start"
+            | "dumps[].dump.unloaded[].end"
+            | "dumps[].candidates[].confidence"
+            | "dumps[].candidates[].tier"
+            | "dumps[].candidates[].evidence_tier"
+            | "dumps[].symbol.engine"
+            | "dumps[].symbol.confidence"
+            | "dumps[].symbol.tier"
+            | "wake.sleep_model"
+            | "wake.capabilities.source"
+            | "wake.capabilities.states[]"
+            | "wake.wake_events[].time"
+            | "wake.wake_events[].recorded_time"
+            | "wake.requests_status"
+            | "wake.wake_timers_status"
+            | "wake.sleepstudy_status"
+            | "wake.lastwake_status"
+            | "wake.wake_armed_status"
+            | "wake.low_drips_sessions[].sleep_model"
+            | "fixes[].risk"
+            | "fixes[].backup[].program"
+            | "fixes[].steps[].program"
+            | "fixes[].undo[].program"
+    )
+}
+
+fn is_version_schema_path(path: &str) -> bool {
+    matches!(
+        path,
+        "system.os_build"
+            | "system.gpus[].driver_version"
+            | "system.bios_version"
+            | "incidents[].app_version"
+            | "incidents[].module_version"
+            | "incidents[].version"
+    )
+}
+
+fn collect_audit_strings(val: &serde_json::Value, path: &str, out: &mut Vec<String>) {
+    match val {
+        serde_json::Value::String(s) => {
+            if is_fixed_schema_path(path) || s.is_empty() {
+                return;
+            }
+            if is_version_schema_path(path) && crate::redact::is_version_only(s) {
+                // Keep version numbers out of IPv4 false positives while still scanning
+                // for known secrets/serials/usernames.
+                out.push(format!("Version {s}"));
+            } else {
+                out.push(s.clone());
+            }
+        }
+        serde_json::Value::Array(items) => {
+            let child_path = format!("{path}[]");
+            for item in items {
+                collect_audit_strings(item, &child_path, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                let child_path = if path.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{path}.{k}")
+                };
+                collect_audit_strings(v, &child_path, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Redact the bundle and render both formats. Deterministic for identical input.
 pub fn build_export(
     bundle: &DiagnosticBundle,
@@ -949,13 +1144,36 @@ pub fn build_export(
     redact_bundle(&mut rb, &mut red);
     let md_body = render_markdown(&rb, lang);
     let json_body = render_json(&rb);
-    let residual = red.residual_check_rendered(&[&md_body, &json_body]);
+
+    // 1. Strict per-field check on EVERY variable JSON string leaf (zero SCHEMA_WORDS exemption).
+    let json_val = serde_json::to_value(&rb)?;
+    let mut user_strings = Vec::new();
+    collect_audit_strings(&json_val, "", &mut user_strings);
+    let user_refs: Vec<&str> = user_strings.iter().map(String::as_str).collect();
+    let mut residual = red.residual_check(&user_refs);
+
+    // 2. Rendered full-document scan (catches any patterns/literals across Markdown & JSON).
+    for cat in red.residual_check_rendered(&[&md_body, &json_body]) {
+        if !residual.contains(&cat) {
+            residual.push(cat);
+        }
+    }
+
     let audit = red.audit(residual);
-    let markdown = format!("{md_body}{}", render_audit_section(&audit, lang));
+    let md_final = if audit.residual_check_passed {
+        format!("{md_body}{}", render_audit_section(&audit, lang))
+    } else {
+        let warn = t(
+            lang,
+            "> **DO NOT SHARE:** Redaction self-check FAILED; possible unredacted data remains. Review the audit section at the end.\n\n",
+            "> **请勿分享：** 脱敏自检未通过，可能仍残留未脱敏信息。请查看文末审计结果。\n\n",
+        );
+        format!("{warn}{md_body}{}", render_audit_section(&audit, lang))
+    };
     rb.redaction = Some(audit);
     let json = render_json(&rb);
     Ok(ExportResult {
-        markdown,
+        markdown: md_final,
         json,
         preview: red.preview(),
         bundle: rb,
@@ -1138,6 +1356,18 @@ pub fn render_wake_terminal(b: &DiagnosticBundle, lang: Lang) -> String {
     }
     for wn in &w.sleepstudy_warnings {
         let _ = writeln!(s, "! SleepStudy: {wn}");
+    }
+    if !w.skipped.is_empty() {
+        let _ = writeln!(s, "\n== {} ==", t(lang, "Skipped", "已跳过"));
+        for k in &w.skipped {
+            let _ = writeln!(
+                s,
+                "- {}: {} {}",
+                k.item,
+                k.reason.get(lang),
+                k.how_to.get(lang)
+            );
+        }
     }
     const WAKE_TAGS: &[&str] = &[
         "sleep_session",

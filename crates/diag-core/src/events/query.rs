@@ -44,11 +44,12 @@ pub static EVENT_SPECS: &[EventSpec] = &[
         provider: "Display",
         ids: &[4101],
     },
-    // Hardware errors
+    // Hardware errors (include 1 and 41 for non-informational records; isolated into
+    // its own XPath chunk so noisy WHEA storms cannot evict 6008 / 4101).
     EventSpec {
         channel: "System",
         provider: "Microsoft-Windows-WHEA-Logger",
-        ids: &[17, 18, 19, 20, 46, 47],
+        ids: &[1, 17, 18, 19, 20, 41, 46, 47],
     },
     // Driver installs and Windows Update installs
     EventSpec {
@@ -131,6 +132,8 @@ pub const MAX_XPATH_EXPRESSIONS: usize = 14;
 
 /// Build chunked XPath queries per channel, each staying within
 /// [`MAX_XPATH_EXPRESSIONS`] conditions (including the `timediff` clause).
+/// Noisy providers like `Microsoft-Windows-WHEA-Logger` get a dedicated chunk so
+/// high-frequency corrected errors cannot crowd out Event 6008 or Display 4101 (I7).
 pub fn xpath_queries_chunked(window_ms: u64) -> Vec<(&'static str, String)> {
     let mut channels: Vec<&'static str> = EVENT_SPECS.iter().map(|s| s.channel).collect();
     channels.dedup();
@@ -139,6 +142,19 @@ pub fn xpath_queries_chunked(window_ms: u64) -> Vec<(&'static str, String)> {
         let mut batch: Vec<String> = Vec::new();
         let mut exprs = 1usize; // TimeCreated[timediff(...)]
         for s in EVENT_SPECS.iter().filter(|s| s.channel == ch) {
+            let isolated = s
+                .provider
+                .eq_ignore_ascii_case("Microsoft-Windows-WHEA-Logger");
+            if isolated {
+                out.push((
+                    ch,
+                    format!(
+                        "*[System[({}) and TimeCreated[timediff(@SystemTime) <= {window_ms}]]]",
+                        spec_clause(s)
+                    ),
+                ));
+                continue;
+            }
             let cost = spec_expr_count(s);
             if !batch.is_empty() && exprs + cost > MAX_XPATH_EXPRESSIONS {
                 out.push((

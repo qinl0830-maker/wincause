@@ -22,15 +22,14 @@ kinds = ["kernel_power_41"]
 confidence = "medium"
 boost_if_related = ["whea"]
 when.facts = { interpretation = "^no_bugcheck_power_loss_or_hang$" }
-title.en = "Sudden restart with no blue screen: power or hard freeze, not a 'Kernel-Power' bug"
-title.zh = "无蓝屏的突然重启：断电或彻底死机，并不是“Kernel-Power”本身出错"
-explain.en = """Event 41 only records that Windows did not shut down cleanly. BugcheckCode = 0 means no blue screen was \
-recorded, so this event is the RESULT, not the cause. Typical causes: the power was cut (power strip, outage, loose cable), \
-the power supply could not handle a load spike (often while gaming), thermal protection, an unstable overclock / XMP / \
-undervolt, or a complete freeze after which the PC was switched off."""
-explain.zh = """事件 41 只表示 Windows 没有正常关机。BugcheckCode 为 0 说明没有记录到蓝屏，所以它是“结果”而不是“原因”。\
-常见原因：断电（插排、停电、线松）、电源扛不住瞬时负载（多见于玩游戏时）、过热保护、超频/XMP/降压不稳定，\
-或者系统彻底卡死后被断电。"""
+title.en = "Unexpected restart (Event 41 recorded no bugcheck code): check power, freeze, or missing crash dump"
+title.zh = "意外重启（事件 41 未记录蓝屏代码）：排查断电、死机或转储写入失败"
+explain.en = """Event 41 only records that Windows did not shut down cleanly. BugcheckCode = 0 means Event 41 itself did not \
+record a stop code—it is the RESULT, not the cause. Typical causes include a sudden power cut, PSU load spike, thermal \
+shutdown, unstable overclock/XMP/undervolt, or hard freeze; however, a blue screen whose crash dump failed to initialize \
+(check Event 1001, crash dumps, and volmgr errors) can also leave BugcheckCode = 0."""
+explain.zh = """事件 41 只表示 Windows 没有正常关机。BugcheckCode 为 0 说明事件 41 本身未记录蓝屏代码，它是“结果”而不是“原因”。\
+常见原因包括断电、电源瞬时负载不足、过热保护、超频/XMP/降压不稳定或彻底死机；此外，蓝屏后转储初始化失败（请核对同链转储、事件 1001 及 volmgr 错误）也可能令该字段为 0。"""
 actions.en = [
   "If it happens under load (games, rendering): watch CPU/GPU temperatures and power with a hardware monitor, and test with overclocks/XMP/undervolts disabled.",
   "Check the power path: wall socket, power strip, PSU cables; on laptops try another charger and check battery health.",
@@ -144,13 +143,26 @@ id = "bsod-graphics"
 kinds = ["bug_check", "kernel_power_41"]
 confidence = "medium"
 boost_if_related = ["gpu_tdr", "driver_change_72h"]
-when.bugcheck = [0x116, 0x117, 0x119, 0x10E, 0x113, 0x141]
+when.bugcheck = [0x116, 0x119, 0x10E, 0x113]
 title.en = "Graphics driver / GPU failure ({bugcheck_code})"
 title.zh = "显卡驱动/显卡故障（{bugcheck_code}）"
-explain.en = "These codes come from the graphics stack: the GPU stopped responding and could not be reset (0x116), recovered after a live timeout dump (0x117/0x141), or hit an internal display-driver error. dxgkrnl.sys is usually only the messenger; the vendor driver (nvlddmkm, amdkmdag, igdkmd64...) or the GPU itself is the usual suspect."
-explain.zh = "这类代码来自图形子系统：显卡停止响应且无法复位（0x116）、超时恢复并生成实时内核转储（0x117/0x141），或显示驱动发生内部错误。dxgkrnl.sys 通常只是“报信者”，真正的嫌疑通常是厂商驱动（nvlddmkm、amdkmdag、igdkmd64 等）或显卡本身。"
+explain.en = "These stop codes come from the graphics stack: the GPU stopped responding and could not be reset (0x116), or the display driver hit a fatal internal error. dxgkrnl.sys is usually only the messenger; the vendor driver (nvlddmkm, amdkmdag, igdkmd64...) or the GPU itself is the usual suspect."
+explain.zh = "这类蓝屏代码来自图形子系统：显卡停止响应且无法复位（0x116），或显示驱动发生致命内部错误。dxgkrnl.sys 通常只是“报信者”，真正的嫌疑通常是厂商驱动（nvlddmkm、amdkmdag、igdkmd64 等）或显卡本身。"
 actions.en = ["Clean-install the latest (or previous stable) GPU driver from the vendor.", "Remove GPU overclocks/undervolts and check GPU temperatures.", "Check the GPU power cables and PSU capacity."]
 actions.zh = ["从显卡厂商官网干净安装最新（或上一个稳定版）驱动。", "撤销显卡超频/降压，检查显卡温度。", "检查显卡供电线和电源额定功率。"]
+
+[[rule]]
+id = "gpu-live-dump"
+kinds = ["bug_check"]
+confidence = "medium"
+boost_if_related = ["gpu_tdr", "driver_change_72h"]
+when.bugcheck = [0x117, 0x141]
+title.en = "GPU timeout live kernel dump ({bugcheck_code}, not a rebooting blue screen)"
+title.zh = "显卡超时实时内核转储（{bugcheck_code}，非重启蓝屏）"
+explain.en = "0x117 (VIDEO_TDR_TIMEOUT_DETECTED) and 0x141 (VIDEO_ENGINE_TIMEOUT_DETECTED) are live kernel dumps captured when the GPU or display driver timed out without rebooting the OS. The dump itself shows a timeout occurred; check Display Event 4101 to confirm whether the driver recovered cleanly."
+explain.zh = "0x117（VIDEO_TDR_TIMEOUT_DETECTED）和 0x141（VIDEO_ENGINE_TIMEOUT_DETECTED）是显卡或显示驱动超时时生成的实时内核转储，不会导致蓝屏重启。该转储本身说明发生了超时，是否成功恢复需结合 Display 事件 4101 等独立记录确认。"
+actions.en = ["Clean-install the latest (or previous stable) GPU driver from the vendor.", "Remove GPU overclocks/undervolts and check GPU temperatures.", "Check whether Display Event 4101 (TDR) or app crashes occurred at the same time."]
+actions.zh = ["从显卡厂商官网干净安装最新（或上一个稳定版）驱动。", "撤销显卡超频/降压并检查显卡温度。", "核对同一时间是否伴随 Display 事件 4101（TDR）或程序崩溃。"]
 
 [[rule]]
 id = "bsod-irql"
@@ -221,12 +233,12 @@ kinds = ["bug_check", "kernel_power_41"]
 confidence = "medium"
 boost_if_related = ["whea"]
 when.bugcheck = [0x124]
-title.en = "Hardware error stopped the system (0x124 WHEA_UNCORRECTABLE_ERROR)"
-title.zh = "硬件错误导致系统停止（0x124 WHEA_UNCORRECTABLE_ERROR）"
-explain.en = "The CPU or chipset reported an error it could not correct. This is a hardware-level report: overclocking/undervolting, overheating, insufficient voltage, failing CPU/RAM/motherboard, or outdated BIOS/microcode."
-explain.zh = "CPU 或芯片组报告了无法纠正的错误，这是硬件层面的报告：超频/降压、过热、电压不足、CPU/内存/主板故障，或 BIOS/微码过旧。"
-actions.en = ["Reset BIOS settings to defaults (remove overclocks, undervolts, XMP).", "Update the BIOS.", "Check temperatures under load.", "If it continues at stock settings, contact the hardware vendor."]
-actions.zh = ["将 BIOS 恢复默认设置（撤销超频、降压、XMP）。", "更新 BIOS。", "检查高负载下的温度。", "如果默认设置下仍然发生，请联系硬件厂商。"]
+title.en = "WHEA uncorrectable hardware/device error stopped the system (0x124)"
+title.zh = "WHEA 无法纠正的硬件/设备错误导致系统停止（0x124）"
+explain.en = "Windows Hardware Error Architecture reported an uncorrectable error (Parameter 1 = {bugcheck_param1}). Depending on the error source (0x0 Machine Check, 0x4 PCI Express, 0x10 Generic/Device), this can involve the CPU, memory, PCIe/NVMe/GPU device, firmware/BIOS, or a driver-reported device fault. Inspect the WHEA error record (`!errrec` in symbol mode) to confirm the exact source."
+explain.zh = "Windows 硬件错误架构（WHEA）报告了无法纠正的错误（参数 1 = {bugcheck_param1}）。不同错误源（如 0x0 机器检查、0x4 PCIe、0x10 通用/设备错误）可能涉及 CPU、内存、PCIe/NVMe/显卡设备、固件/BIOS，也可能由设备驱动触发上报；建议在符号模式下查看 WHEA 错误记录（`!errrec`）确认来源。"
+actions.en = ["Reset BIOS settings to defaults (remove overclocks, undervolts, XMP).", "Update the BIOS/UEFI, chipset, storage/NVMe, and GPU drivers.", "Check temperatures and reseat PCIe/NVMe hardware if applicable.", "Run `wincause bsod --symbols` or inspect the WHEA error record (`!errrec`)."]
+actions.zh = ["将 BIOS 恢复默认设置（撤销超频、降压、XMP）。", "更新 BIOS/UEFI、芯片组、存储/NVMe 及显卡驱动。", "检查高负载温度，台式机可重新插拔 PCIe/NVMe 硬件。", "运行 `wincause bsod --symbols` 或检查 WHEA 错误记录（`!errrec`）。"]
 
 [[rule]]
 id = "bsod-clock-watchdog"
@@ -246,10 +258,10 @@ kinds = ["bug_check", "kernel_power_41"]
 confidence = "medium"
 boost_if_related = ["driver_change_72h"]
 when.bugcheck = [0x133]
-title.en = "A driver held the CPU for too long (0x133 DPC_WATCHDOG_VIOLATION)"
-title.zh = "某个驱动占用 CPU 时间过长（0x133 DPC_WATCHDOG_VIOLATION）"
-explain.en = "A driver's deferred work ran far too long. Storage (SSD firmware/AHCI/RAID drivers), network and graphics drivers are common causes."
-explain.zh = "某个驱动的延迟过程调用运行时间过长。存储（SSD 固件/AHCI/RAID 驱动）、网卡和显卡驱动是常见原因。"
+title.en = "DPC watchdog timeout at high IRQL (0x133 DPC_WATCHDOG_VIOLATION)"
+title.zh = "高 IRQL 延迟过程调用看门狗超时（0x133 DPC_WATCHDOG_VIOLATION）"
+explain.en = "DPC_WATCHDOG_VIOLATION (Parameter 1 = {bugcheck_param1}): 0x0 means a single driver's DPC or ISR ran longer than allowed; 0x1 means cumulative time spent at DISPATCH_LEVEL or above exceeded the watchdog limit across one or more drivers/interrupts. Storage (SSD firmware/AHCI/NVMe/RAID), network, and graphics drivers are common causes."
+explain.zh = "DPC_WATCHDOG_VIOLATION（参数 1 = {bugcheck_param1}）：0x0 表示单个驱动的 DPC 或 ISR 运行时间过长；0x1 表示系统在 DISPATCH_LEVEL 及以上高 IRQL 的累计耗时超过看门狗上限（可能涉及多个驱动或中断风暴）。存储（SSD 固件/AHCI/NVMe/RAID）、网卡和显卡驱动是常见原因。"
 actions.en = ["Update SSD firmware and storage controller drivers.", "Update network and graphics drivers.", "Run `wincause bsod --symbols`."]
 actions.zh = ["更新 SSD 固件和存储控制器驱动。", "更新网卡与显卡驱动。", "运行 `wincause bsod --symbols`。"]
 
@@ -300,20 +312,33 @@ kinds = ["gpu_tdr"]
 confidence = "medium"
 boost_if_related = ["driver_change_72h", "app_crash"]
 when.min_repeat = 3
-title.en = "The graphics driver {driver} keeps timing out and resetting (TDR)"
-title.zh = "显卡驱动 {driver} 反复超时并被重置（TDR）"
+title.en = "The graphics driver {driver} timed out and reset {repeat_count} times (TDR)"
+title.zh = "显卡驱动 {driver} 反复超时并被重置 {repeat_count} 次（TDR）"
 explain.en = "Event 4101 means the GPU did not respond for about 2 seconds and Windows reset the driver (screen flicker or black screen, games crash). Repeated resets point to the GPU driver version, an unstable GPU overclock, overheating, or insufficient power."
 explain.zh = "事件 4101 表示显卡约 2 秒没有响应，Windows 重置了驱动（表现为闪屏、黑屏或游戏崩溃）。频繁重置通常指向显卡驱动版本、显卡超频不稳定、过热或供电不足。"
 actions.en = ["Clean-install a different GPU driver version (latest or previous stable).", "Remove GPU overclocks and test at stock clocks.", "Check GPU temperature and power cables."]
 actions.zh = ["干净安装另一个显卡驱动版本（最新版或上一个稳定版）。", "撤销显卡超频，用默认频率测试。", "检查显卡温度与供电线。"]
 
 [[rule]]
+id = "tdr-multiple"
+kinds = ["gpu_tdr"]
+confidence = "low"
+when.min_repeat = 2
+when.facts = { repeat_count = "^2$" }
+title.en = "Graphics driver {driver} timed out {repeat_count} times and recovered (TDR)"
+title.zh = "显卡驱动 {driver} 发生 {repeat_count} 次超时并已恢复（TDR）"
+explain.en = "Two GPU timeouts in the same window are worth watching: if they align with game crashes or keep occurring, treat them as a GPU driver or stability issue."
+explain.zh = "同一时段内发生了两次显卡超时：如果与游戏崩溃重合或继续出现，应按显卡驱动或稳定性问题排查。"
+actions.en = ["Clean-install a different GPU driver version if it repeats; check GPU clocks and temperatures."]
+actions.zh = ["若再次发生请干净重装另一版显卡驱动，并检查显卡频率与温度。"]
+
+[[rule]]
 id = "tdr-single"
 kinds = ["gpu_tdr"]
 fallback = true
 confidence = "low"
-title.en = "Graphics driver {driver} timed out once and recovered (TDR)"
-title.zh = "显卡驱动 {driver} 发生过一次超时并已恢复（TDR）"
+title.en = "Graphics driver {driver} timed out ({repeat_count} time(s)) and recovered (TDR)"
+title.zh = "显卡驱动 {driver} 发生 {repeat_count} 次超时并已恢复（TDR）"
 explain.en = "A single GPU timeout can be a one-off. If it repeats or lines up with game crashes, treat it as a GPU driver/stability issue."
 explain.zh = "单次显卡超时可能只是偶发。如果反复出现，或与游戏崩溃时间吻合，就应按显卡驱动/稳定性问题处理。"
 actions.en = ["Keep an eye on it; update the GPU driver if it repeats."]
@@ -336,12 +361,12 @@ id = "whea-fatal"
 kinds = ["whea"]
 confidence = "medium"
 when.facts = { fatal = "^true$" }
-title.en = "The hardware reported an uncorrected error (WHEA)"
-title.zh = "硬件报告了无法纠正的错误（WHEA）"
-explain.en = "WHEA-Logger recorded an error the hardware could not fix. This comes from the CPU, memory controller or PCIe devices and is not a software bug."
-explain.zh = "WHEA-Logger 记录到了硬件无法自行纠正的错误。它来自 CPU、内存控制器或 PCIe 设备，不是软件缺陷。"
-actions.en = ["Remove overclocks/undervolts and XMP; update the BIOS.", "Check temperatures and reseat GPU/NVMe drives (desktops)."]
-actions.zh = ["撤销超频/降压与 XMP，并更新 BIOS。", "检查温度；台式机可重新插拔显卡/NVMe 硬盘。"]
+title.en = "WHEA reported an uncorrected hardware/device error"
+title.zh = "WHEA 报告了无法纠正的硬件/设备错误"
+explain.en = "WHEA-Logger recorded an uncorrectable error from the CPU, memory controller, PCIe/NVMe/GPU device, or firmware. While hardware instability is the primary suspect, inspect the WHEA error record and firmware/driver updates rather than assuming software or firmware can never be involved."
+explain.zh = "WHEA-Logger 记录到了来自 CPU、内存控制器、PCIe/NVMe/显卡设备或固件的无法纠正错误。虽然硬件不稳定是首要嫌疑，仍应结合 WHEA 错误记录以及固件/驱动更新核对具体来源，不宜直接排除所有驱动或固件因素。"
+actions.en = ["Remove overclocks/undervolts and XMP; update the BIOS and device drivers.", "Check temperatures and reseat GPU/NVMe drives (desktops)."]
+actions.zh = ["撤销超频/降压与 XMP，并更新 BIOS 及相关设备驱动。", "检查温度；台式机可重新插拔显卡/NVMe 硬盘。"]
 
 [[rule]]
 id = "whea-corrected-repeated"
@@ -374,7 +399,7 @@ explain.zh = "少量已纠正错误通常无害，留意是否变得频繁即可
 id = "app-crash-gpu-driver"
 kinds = ["app_crash"]
 confidence = "medium"
-boost_if_related = ["gpu_tdr", "wer_report"]
+boost_if_related = ["gpu_tdr", "wer_livekernel_gpu"]
 when.facts = { module = "(?i)^(nvwgf2umx|nvwgf2um|nvoglv64|nvd3dumx|nvcuda64|nvcuda|nvapi64|atidxx64|atiumd64|amdxx64|amdxc64|amdvlk64|igd10iumd64|igd12umd64|igdumdim64|igc64|ig9icd64|ig12icd64)\\.dll$" }
 title.en = "{app} crashed inside the graphics driver ({module})"
 title.zh = "{app} 在显卡驱动（{module}）内部崩溃"
@@ -451,6 +476,7 @@ actions.zh = ["更新或重装程序；验证游戏文件。", "对照时间轴�
 id = "standby-low-drips"
 kinds = ["sleep_session"]
 confidence = "medium"
+when.facts = { sleep_model = "^modern_standby_s0ix$" }
 when.num_lt = { drips_percent = 80.0 }
 title.en = "Standby is not reaching deep sleep (DRIPS {drips_percent}%)"
 title.zh = "待机时没有进入深度休眠（DRIPS {drips_percent}%）"
@@ -476,10 +502,10 @@ id = "power-request-keeps-awake"
 kinds = ["power_request"]
 confidence = "medium"
 when.facts = { category = "^(SYSTEM|EXECUTION|AWAYMODE)$" }
-title.en = "{name} is currently preventing sleep ({category} request)"
-title.zh = "{name} 正在阻止系统睡眠（{category} 请求）"
-explain.en = "Programs and drivers can ask Windows not to sleep (playing audio, downloading, keeping a remote session). While this request is active the PC will not sleep on its own."
-explain.zh = "程序和驱动可以请求 Windows 不要睡眠（如播放音频、下载、保持远程会话）。只要该请求存在，电脑就不会自动睡眠。"
+title.en = "Active {category} power request held by {name}"
+title.zh = "{name} 当前持有活动的 {category} 电源请求"
+explain.en = "Programs and drivers hold power requests (playing audio, downloading, keeping a remote session). On S3 systems this prevents idle sleep; on Modern Standby (S0ix), platform policy, battery timeouts, and overrides affect whether an EXECUTION request blocks low-power idle."
+explain.zh = "程序或驱动当前持有电源请求（如播放音频、下载、保持远程会话）。在 S3 模式下这会阻止自动睡眠；在现代待机（S0ix）下，具体是否阻止低功耗空闲还取决于电池模式、平台策略和电源请求覆盖设置。"
 actions.en = ["Close the program or stop the audio stream; for drivers, check for stuck audio devices.", "Administrators can override a specific requester with `powercfg /requestsoverride`."]
 actions.zh = ["关闭对应程序或停止音频流；如果是驱动，检查是否有卡住的音频设备。", "管理员可以用 `powercfg /requestsoverride` 忽略特定请求者。"]
 
@@ -487,7 +513,7 @@ actions.zh = ["关闭对应程序或停止音频流；如果是驱动，检查�
 id = "wake-timer-update"
 kinds = ["wake_timer"]
 confidence = "medium"
-when.facts = { reason = "(?i)(UpdateOrchestrator|Universal Orchestrator|Reboot|UpdateAssistant|MusNotification)" }
+when.facts = { reason = "(?i)(UpdateOrchestrator|Universal Orchestrator|WindowsUpdate|UpdateAssistant|MusNotification)" }
 title.en = "Windows Update is scheduled to wake the PC"
 title.zh = "Windows 更新计划任务会唤醒电脑"
 explain.en = "Windows Update maintenance tasks are allowed to wake the computer to install updates or restart. This is a common cause of 'my PC turned on at night'."

@@ -153,7 +153,9 @@ fn tdr_whea_wake_driver_update() {
             device,
             driver,
             version,
+            success,
         } => {
+            assert!(success);
             assert!(
                 device.unwrap().starts_with(r"PCI\VEN_10DE&DEV_2684"),
                 "XML entities decoded"
@@ -307,4 +309,113 @@ fn event6008_extracts_shutdown_time_and_whea_filters_non_error_ids() {
 fn rejects_garbage() {
     assert!(parse_event_xml("<Event><System></System></Event>").is_err());
     assert!(parse_event_xml("not xml").is_err());
+}
+
+#[test]
+fn round2_s1_s12_i8_g6_event_validation_pnp_failures_and_xml_recovery() {
+    // S1: Non-hex FaultingOffset and ExceptionCode are rejected instead of leaking verbatim.
+    let bad_app = r#"<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+      <System>
+        <Provider Name="Application Error" />
+        <EventID>1000</EventID>
+        <Level>2</Level>
+        <TimeCreated SystemTime="2026-12-16T08:00:05Z" />
+        <Channel>Application</Channel>
+      </System>
+      <EventData>
+        <Data Name="AppName">app.exe</Data>
+        <Data Name="ModuleName">mod.dll</Data>
+        <Data Name="ExceptionCode">system</Data>
+        <Data Name="FaultingOffset">info</Data>
+      </EventData>
+    </Event>"#;
+    match classify(&parse_event_xml(bad_app).unwrap()).unwrap().0 {
+        IncidentKind::AppCrash {
+            exception_code,
+            fault_offset,
+            ..
+        } => {
+            assert!(
+                exception_code.is_none(),
+                "bad ExceptionCode leaked: {exception_code:?}"
+            );
+            assert!(
+                fault_offset.is_none(),
+                "bad FaultingOffset leaked: {fault_offset:?}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // I8: Failed UserPnp 20001/20003 does NOT count as a successful driver installation.
+    let failed_pnp = r#"<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+      <System>
+        <Provider Name="Microsoft-Windows-UserPnp" />
+        <EventID>20001</EventID>
+        <Level>4</Level>
+        <TimeCreated SystemTime="2026-12-16T08:00:05Z" />
+        <Channel>System</Channel>
+      </System>
+      <UserData>
+        <InstallDeviceID>
+          <DriverName>bad.sys</DriverName>
+          <InstallStatus>0x80070005</InstallStatus>
+        </InstallDeviceID>
+      </UserData>
+    </Event>"#;
+    let (k, _, _) = classify(&parse_event_xml(failed_pnp).unwrap()).unwrap();
+    assert!(matches!(
+        k,
+        IncidentKind::DriverChange { success: false, .. }
+    ));
+    assert!(!k.is_change());
+
+    // S12: Power-Troubleshooter V3 extracts WakeTime, WakeSourceType, WakeTimerOwner, WakeTimerContext.
+    let wake_v3 = r#"<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+      <System>
+        <Provider Name="Microsoft-Windows-Power-Troubleshooter" />
+        <EventID>1</EventID>
+        <Level>4</Level>
+        <TimeCreated SystemTime="2026-12-16T08:05:00Z" />
+        <Channel>System</Channel>
+      </System>
+      <EventData>
+        <Data Name="SleepTime">2026-12-16T00:00:00Z</Data>
+        <Data Name="WakeTime">2026-12-16T08:00:00Z</Data>
+        <Data Name="WakeSourceType">6</Data>
+        <Data Name="WakeTimerOwner">svchost.exe</Data>
+        <Data Name="WakeTimerContext">UpdateOrchestrator</Data>
+      </EventData>
+    </Event>"#;
+    match classify(&parse_event_xml(wake_v3).unwrap()).unwrap().0 {
+        IncidentKind::Wake {
+            wake_time,
+            wake_source_type,
+            wake_timer_owner,
+            wake_timer_context,
+            ..
+        } => {
+            assert_eq!(wake_time.as_deref(), Some("2026-12-16T08:00:00Z"));
+            assert_eq!(wake_source_type.as_deref(), Some("Wake Timer"));
+            assert_eq!(wake_timer_owner.as_deref(), Some("svchost.exe"));
+            assert_eq!(wake_timer_context.as_deref(), Some("UpdateOrchestrator"));
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // G6: `<Events>` wrapper with truncated middle record recovers BOTH first and last valid events.
+    let wrapped_broken = r#"<Events>
+      <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+        <System><Provider Name="EventLog"/><EventID>6008</EventID><Level>2</Level><TimeCreated SystemTime="2026-12-16T01:00:00Z"/><Channel>System</Channel></System>
+      </Event>
+      <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><Broken
+      <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+        <System><Provider Name="EventLog"/><EventID>6008</EventID><Level>2</Level><TimeCreated SystemTime="2026-12-16T02:00:00Z"/><Channel>System</Channel></System>
+      </Event>
+    </Events>"#;
+    let res = parse_events_xml_multi(wrapped_broken);
+    let ok = res.iter().filter(|r| r.is_ok()).count();
+    let err = res.iter().filter(|r| r.is_err()).count();
+    assert_eq!(ok, 2, "must recover both first and last event: {res:?}");
+    assert_eq!(err, 1, "must report the broken middle event: {res:?}");
 }

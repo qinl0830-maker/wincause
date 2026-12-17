@@ -159,36 +159,165 @@ fn key_has(k: &str, needles: &[&str]) -> bool {
     needles.iter().any(|n| l.contains(n))
 }
 
-/// Convert a duration value to seconds based on the key's unit suffix.
-/// Bare `Duration` / `LowPowerStateTime` fields in real Windows SleepStudy data
-/// are encoded in 100-nanosecond ticks (1 s = 10_000_000 ticks).
-fn duration_secs(key: &str, v: f64, warnings: &mut Vec<String>) -> f64 {
+static ISO_DUR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^P(?:(\d+(?:\.\d+)?)D)?(?:T(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?)?$")
+        .unwrap()
+});
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TimeUnit {
+    Seconds,
+    Milliseconds,
+    Microseconds,
+    Ticks100Ns,
+    Nanoseconds,
+    Unknown,
+}
+
+fn parse_iso_duration(s: &str) -> Option<f64> {
+    let t = s.trim();
+    if !t.starts_with('P') && !t.starts_with('p') {
+        return None;
+    }
+    let c = ISO_DUR.captures(t)?;
+    if c.get(1).is_none() && c.get(2).is_none() && c.get(3).is_none() && c.get(4).is_none() {
+        return None;
+    }
+    let d: f64 = c
+        .get(1)
+        .and_then(|m| m.as_str().parse().ok())
+        .unwrap_or(0.0);
+    let h: f64 = c
+        .get(2)
+        .and_then(|m| m.as_str().parse().ok())
+        .unwrap_or(0.0);
+    let m: f64 = c
+        .get(3)
+        .and_then(|m| m.as_str().parse().ok())
+        .unwrap_or(0.0);
+    let s: f64 = c
+        .get(4)
+        .and_then(|m| m.as_str().parse().ok())
+        .unwrap_or(0.0);
+    Some(d * 86400.0 + h * 3600.0 + m * 60.0 + s)
+}
+
+fn explicit_unit(key: &str) -> TimeUnit {
     let l = key.to_ascii_lowercase();
     if l.contains("100ns") || l.contains("tick") {
-        v / 1e7
+        TimeUnit::Ticks100Ns
     } else if l.ends_with("ns") {
-        v / 1e9
-    } else if l.ends_with("ms") || l.contains("milli") {
-        v / 1e3
+        TimeUnit::Nanoseconds
     } else if l.ends_with("us") || l.contains("micro") {
-        v / 1e6
+        TimeUnit::Microseconds
+    } else if l.ends_with("ms") || l.contains("milli") {
+        TimeUnit::Milliseconds
     } else if l.ends_with("sec") || l.ends_with("seconds") || l.ends_with("secs") {
-        v
-    } else if v >= 10_000_000.0 {
-        // Real SleepStudy uses 100ns FILETIME ticks on unitless keys like "Duration".
-        let w = format!("unitless duration key {key:?} ({v:.0}) treated as 100ns ticks");
+        TimeUnit::Seconds
+    } else {
+        TimeUnit::Unknown
+    }
+}
+
+fn scale_to_secs(v: f64, unit: TimeUnit) -> Option<f64> {
+    match unit {
+        TimeUnit::Seconds => Some(v),
+        TimeUnit::Milliseconds => Some(v / 1e3),
+        TimeUnit::Microseconds => Some(v / 1e6),
+        TimeUnit::Ticks100Ns => Some(v / 1e7),
+        TimeUnit::Nanoseconds => Some(v / 1e9),
+        TimeUnit::Unknown => None,
+    }
+}
+
+/// Parse a duration value (either numeric or ISO-8601 `PT...`) using explicit key suffix
+/// or a schema-specific default unit (`html_default` = Microseconds for Win11 `energy.dll.mui`
+/// `Duration`, Ticks100Ns for `Info.*LowPowerStateTime` / XML `ScenarioInstance`).
+fn parse_duration_val(
+    key: &str,
+    v: &Value,
+    default_unit: TimeUnit,
+    warnings: &mut Vec<String>,
+) -> Option<(f64, TimeUnit)> {
+    if let Value::String(s) = v {
+        if let Some(secs) = parse_iso_duration(s) {
+            return Some((secs, TimeUnit::Seconds));
+        }
+    }
+    let x = num(v)?;
+    if x < 0.0 {
+        return None;
+    }
+    let exp = explicit_unit(key);
+    let unit = if exp != TimeUnit::Unknown {
+        exp
+    } else {
+        default_unit
+    };
+    if let Some(secs) = scale_to_secs(x, unit) {
+        Some((secs, unit))
+    } else {
+        let w = format!("duration key {key:?} has unknown unit; skipped derived ratio");
         if !warnings.contains(&w) {
             warnings.push(w);
         }
-        v / 1e7
+        None
+    }
+}
+
+fn parse_duration_str(
+    key: &str,
+    raw: &str,
+    default_unit: TimeUnit,
+    warnings: &mut Vec<String>,
+) -> Option<(f64, TimeUnit)> {
+    if let Some(secs) = parse_iso_duration(raw) {
+        return Some((secs, TimeUnit::Seconds));
+    }
+    let x: f64 = raw.trim().parse().ok()?;
+    if x < 0.0 {
+        return None;
+    }
+    let exp = explicit_unit(key);
+    let unit = if exp != TimeUnit::Unknown {
+        exp
     } else {
-        if !l.ends_with('s') {
-            let w = format!("duration key {key:?} has no unit; assumed seconds");
-            if !warnings.contains(&w) {
-                warnings.push(w);
-            }
+        default_unit
+    };
+    if let Some(secs) = scale_to_secs(x, unit) {
+        Some((secs, unit))
+    } else {
+        let w = format!("duration key {key:?} has unknown unit; skipped derived ratio");
+        if !warnings.contains(&w) {
+            warnings.push(w);
         }
-        v
+        None
+    }
+}
+
+/// True for SleepStudy sessions representing sleep / standby / screen-off / hibernate.
+/// Follows Windows 11 `energy.dll.mui` ScenarioInstance Type codes:
+/// 0 = Active, 1 = Screen Off, 2/3/4 = Standby/Modern Standby/Sleep, 5 = Hibernate,
+/// 6/7 = Shutdown, 9/10 = Abnormal Shutdown / BugCheck.
+pub fn is_sleep_like(s: &SleepSession) -> bool {
+    match &s.kind {
+        None => true,
+        Some(k) => {
+            let t = k.trim();
+            if let Ok(code) = t.parse::<i64>() {
+                return matches!(code, 1..=5);
+            }
+            let l = t.to_ascii_lowercase();
+            !((l.contains("active") && !l.contains("inactive"))
+                || l.contains("screen on")
+                || l.contains("shutdown")
+                || l.contains("shut down")
+                || l.contains("abnormal")
+                || l.contains("bugcheck")
+                || l.contains("crash")
+                || l == "off"
+                || l == "power off")
+        }
     }
 }
 
@@ -200,21 +329,73 @@ fn percent(key: &str, v: f64) -> f64 {
     }
 }
 
-fn parse_offender(o: &Map<String, Value>) -> Option<Offender> {
-    let name = [
-        "Name",
-        "FriendlyName",
-        "Component",
-        "ComponentName",
-        "Description",
-        "Id",
-    ]
-    .iter()
-    .find_map(|k| {
-        o.iter()
-            .find(|(kk, _)| kk.eq_ignore_ascii_case(k))
-            .and_then(|(_, v)| v.as_str())
-    })?
+fn lookup_ci<'a>(o: &'a Map<String, Value>, names: &[&str]) -> Option<(&'a str, &'a Value)> {
+    for &want in names {
+        if let Some((k, v)) = o.iter().find(|(k, _)| k.eq_ignore_ascii_case(want)) {
+            return Some((k.as_str(), v));
+        }
+    }
+    None
+}
+
+/// Extract key-value pairs from Windows 11 HTML `Metadata.Values` (supports both
+/// `[{"Key": "...", "Value": ...}]` arrays and `{"Info.HwLowPowerStateTime": ...}` objects).
+fn collect_metadata_values(o: &Map<String, Value>) -> Vec<(String, Value)> {
+    let mut pairs = Vec::new();
+    let Some((_, meta_v)) = lookup_ci(o, &["Metadata", "MetaData"]) else {
+        return pairs;
+    };
+    let Some(meta_obj) = meta_v.as_object() else {
+        return pairs;
+    };
+    let target = lookup_ci(meta_obj, &["Values", "Items"])
+        .map(|(_, v)| v)
+        .unwrap_or(meta_v);
+    match target {
+        Value::Object(m) => {
+            for (k, v) in m {
+                pairs.push((k.clone(), v.clone()));
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                if let Some(obj) = item.as_object() {
+                    let key = lookup_ci(obj, &["Key", "Name", "FriendlyName", "Id"])
+                        .and_then(|(_, v)| v.as_str());
+                    let val = lookup_ci(obj, &["Value", "Data"]).map(|(_, v)| v.clone());
+                    if let (Some(k), Some(v)) = (key, val) {
+                        pairs.push((k.to_string(), v));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    pairs
+}
+
+fn find_meta<'a>(meta: &'a [(String, Value)], names: &[&str]) -> Option<(&'a str, &'a Value)> {
+    for &want in names {
+        if let Some((k, v)) = meta.iter().find(|(k, _)| k.eq_ignore_ascii_case(want)) {
+            return Some((k.as_str(), v));
+        }
+    }
+    None
+}
+
+fn parse_offender(o: &Map<String, Value>, default_time_unit: TimeUnit) -> Option<Offender> {
+    let name = lookup_ci(
+        o,
+        &[
+            "Name",
+            "FriendlyName",
+            "ComponentName",
+            "Component",
+            "Description",
+            "Id",
+        ],
+    )
+    .and_then(|(_, v)| v.as_str())?
     .trim()
     .to_string();
     if name.is_empty() {
@@ -224,105 +405,303 @@ fn parse_offender(o: &Map<String, Value>) -> Option<Offender> {
         name,
         ..Default::default()
     };
-    for (k, v) in o {
-        if key_has(k, &["type", "category", "kind"]) {
-            off.kind = v.as_str().map(String::from);
-        } else if key_has(k, &["percent", "pct"]) {
-            off.active_percent = num(v);
-        } else if key_has(k, &["activetime", "active_time", "duration", "activesec"]) {
-            if let Some(x) = num(v) {
-                let mut w = Vec::new();
-                off.active_secs = Some(duration_secs(k, x, &mut w));
-            }
+    if let Some((_, v)) = lookup_ci(o, &["Type", "Category", "Kind"]) {
+        off.kind = v.as_str().map(String::from);
+    }
+    if let Some((_, v)) = lookup_ci(o, &["ActivePercent", "ActiveTimePercent", "Percent", "Pct"]) {
+        off.active_percent = num(v);
+    }
+    if let Some((k, v)) = lookup_ci(
+        o,
+        &[
+            "ActiveTimeSeconds",
+            "ActiveSeconds",
+            "ActiveTimeMs",
+            "ActiveTimeUs",
+            "ActiveTime100ns",
+            "ActiveTime",
+            "Duration",
+        ],
+    ) {
+        let mut w = Vec::new();
+        if let Some((secs, _)) = parse_duration_val(k, v, default_time_unit, &mut w) {
+            off.active_secs = Some(secs);
         }
     }
     Some(off)
 }
 
-fn as_session(o: &Map<String, Value>, warnings: &mut Vec<String>) -> Option<SleepSession> {
-    let dur_key = o
-        .keys()
-        .find(|k| key_has(k, &["duration"]) && num(&o[*k]).is_some())?;
+fn bool_val(v: &Value) -> Option<bool> {
+    match v {
+        Value::Bool(b) => Some(*b),
+        Value::Number(n) => n.as_i64().map(|x| x != 0),
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Some(true),
+            "false" | "0" | "no" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn as_session(
+    o: &Map<String, Value>,
+    root_full_charge: Option<f64>,
+    warnings: &mut Vec<String>,
+) -> Option<SleepSession> {
+    let (dur_key, dur_val) = lookup_ci(
+        o,
+        &[
+            "DurationSeconds",
+            "DurationSecs",
+            "DurationMs",
+            "DurationUs",
+            "Duration100ns",
+            "Duration",
+        ],
+    )?;
+    // Real Win11 `energy.dll.mui` HTML encodes bare `Duration` in microseconds (`FormatDuration` / 1e6).
+    let (dur_secs, dur_unit) =
+        parse_duration_val(dur_key, dur_val, TimeUnit::Microseconds, warnings)?;
+
+    let meta = collect_metadata_values(o);
     let mut s = SleepSession {
-        duration_secs: num(&o[dur_key]).map(|v| duration_secs(dur_key, v, warnings)),
+        duration_secs: Some(dur_secs),
+        start: lookup_ci(
+            o,
+            &[
+                "EntryTimestampLocal",
+                "EntryTimestamp",
+                "StartTimeLocal",
+                "StartTime",
+                "StartTimestamp",
+            ],
+        )
+        .and_then(|(_, v)| v.as_str())
+        .map(String::from),
+        kind: lookup_ci(o, &["Type", "SessionType", "State"]).and_then(|(_, v)| {
+            v.as_str()
+                .map(String::from)
+                .or_else(|| num(v).map(|n| format!("{n:.0}")))
+        }),
         ..Default::default()
     };
-    let mut low_power_time: Option<(String, f64)> = None;
-    let mut full_charge: Option<f64> = None;
-    let mut relevant = false;
-    for (k, v) in o {
-        if key_has(k, &["drips"]) {
-            if let Some(x) = num(v) {
-                relevant = true;
-                if key_has(k, &["time", "duration", "tick", "ns", "ms", "us", "sec"]) {
-                    if !key_has(k, &["sw", "software"]) {
-                        low_power_time = Some((k.clone(), x));
+
+    let mut relevant = !meta.is_empty() || s.kind.is_some();
+
+    // 1. Hardware & Software DRIPS percent (explicit percentage keys first, priority-ordered).
+    if let Some((k, v)) = lookup_ci(
+        o,
+        &[
+            "HwDripsPercent",
+            "HardwareDripsPercent",
+            "DripsPercent",
+            "LowPowerStateTimePercent",
+        ],
+    ) {
+        if let Some(x) = num(v) {
+            relevant = true;
+            s.drips_percent = Some(percent(k, x));
+        }
+    }
+    if let Some((k, v)) = lookup_ci(o, &["SwDripsPercent", "SoftwareDripsPercent"]) {
+        if let Some(x) = num(v) {
+            relevant = true;
+            s.sw_drips_percent = Some(percent(k, x));
+        }
+    }
+
+    // 2. Hardware & Software LowPowerStateTime (from Metadata.Values or flat fields).
+    // In Win11 `energy.dll.mui`, Info.HwLowPowerStateTime / Info.SwLowPowerStateTime are 100ns ticks
+    // (`100 * lowPower / Duration_us / 10 == (lowPower / 1e7) / (Duration_us / 1e6) * 100`).
+    let hw_lp = find_meta(
+        &meta,
+        &[
+            "Info.HwLowPowerStateTime",
+            "HwLowPowerStateTime",
+            "Info.LowPowerStateTime",
+            "LowPowerStateTime",
+        ],
+    )
+    .or_else(|| {
+        lookup_ci(
+            o,
+            &[
+                "HwLowPowerStateTime100ns",
+                "HwLowPowerStateTime",
+                "HwDripsTime100ns",
+                "HwDripsTime",
+                "LowPowerStateTime100ns",
+                "LowPowerStateTime",
+                "LowPowerTime",
+                "DripsTime",
+            ],
+        )
+    });
+    if s.drips_percent.is_none() {
+        if let Some((k, v)) = hw_lp {
+            relevant = true;
+            if let Some((lp_secs, _)) = parse_duration_val(k, v, TimeUnit::Ticks100Ns, warnings) {
+                if dur_secs > 0.0 && lp_secs <= dur_secs * 1.02 {
+                    s.drips_percent = Some((lp_secs / dur_secs * 100.0).clamp(0.0, 100.0));
+                } else if dur_secs > 0.0 {
+                    let w = format!(
+                        "SleepStudy HW low-power time ({lp_secs:.1}s) exceeded session duration ({dur_secs:.1}s); omitted DRIPS%"
+                    );
+                    if !warnings.contains(&w) {
+                        warnings.push(w);
                     }
-                } else if key_has(k, &["sw", "software"]) {
-                    s.sw_drips_percent = Some(percent(k, x));
-                } else {
-                    s.drips_percent = Some(percent(k, x));
                 }
             }
-        } else if key_has(k, &["lowpowerstatetime", "lowpowertime", "hwlowpower"]) {
-            if let Some(x) = num(v) {
-                relevant = true;
-                low_power_time = Some((k.clone(), x));
+        }
+    }
+
+    let sw_lp =
+        find_meta(&meta, &["Info.SwLowPowerStateTime", "SwLowPowerStateTime"]).or_else(|| {
+            lookup_ci(
+                o,
+                &[
+                    "SwLowPowerStateTime100ns",
+                    "SwLowPowerStateTime",
+                    "SwDripsTime",
+                ],
+            )
+        });
+    if s.sw_drips_percent.is_none() {
+        if let Some((k, v)) = sw_lp {
+            relevant = true;
+            if let Some((lp_secs, _)) = parse_duration_val(k, v, TimeUnit::Ticks100Ns, warnings) {
+                if dur_secs > 0.0 && lp_secs <= dur_secs * 1.02 {
+                    s.sw_drips_percent = Some((lp_secs / dur_secs * 100.0).clamp(0.0, 100.0));
+                }
             }
-        } else if key_has(
-            k,
-            &[
-                "energydrain",
-                "energychange",
-                "energy_drain",
-                "dischargedenergy",
-                "batterydrain",
-            ],
-        ) {
-            if let Some(x) = num(v) {
-                relevant = true;
+        }
+    }
+
+    // 3. Battery drain (explicit drain keys OR Win11 entry/exit remaining capacity with AC/battery check).
+    let on_ac = lookup_ci(o, &["OnAc", "AcOnline", "EntryOnAc"])
+        .or_else(|| find_meta(&meta, &["Info.OnAc", "OnAc"]))
+        .and_then(|(_, v)| bool_val(v));
+    let exit_on_ac = lookup_ci(o, &["ExitOnAc"]).and_then(|(_, v)| bool_val(v));
+    let entry_batt_cnt =
+        lookup_ci(o, &["EntryBatteryCount", "BatteryCountAtStart"]).and_then(|(_, v)| num(v));
+    let exit_batt_cnt =
+        lookup_ci(o, &["ExitBatteryCount", "BatteryCountAtEnd"]).and_then(|(_, v)| num(v));
+    let batt_consistent = match (entry_batt_cnt, exit_batt_cnt) {
+        (Some(a), Some(b)) => (a - b).abs() < 0.01 && a > 0.0,
+        _ => true,
+    };
+
+    if let Some((k, v)) = lookup_ci(
+        o,
+        &[
+            "EnergyDrainMWh",
+            "EnergyDrain",
+            "DischargedEnergy",
+            "BatteryDrain",
+            "EnergyChange",
+        ],
+    ) {
+        if let Some(x) = num(v) {
+            relevant = true;
+            if key_has(k, &["change"]) {
+                // Negative EnergyChange means battery discharged; positive means charged.
+                if x < 0.0 && on_ac != Some(true) {
+                    s.energy_drain_mwh = Some(-x);
+                }
+            } else {
                 s.energy_drain_mwh = Some(x.abs());
             }
-        } else if key_has(k, &["fullchargecapacity", "full_charge_capacity"]) {
-            full_charge = num(v);
-        } else if key_has(k, &["offender", "blocker", "activator", "topcomponent"]) {
-            if let Value::Array(items) = v {
-                relevant = true;
-                s.offenders = items
-                    .iter()
-                    .filter_map(|i| i.as_object())
-                    .filter_map(parse_offender)
-                    .collect();
-            }
-        } else if s.start.is_none()
-            && key_has(
-                k,
-                &["starttime", "start_time", "starttimestamp", "startlocal"],
+        }
+    } else if on_ac != Some(true) && exit_on_ac != Some(true) && batt_consistent {
+        let entry_cap = lookup_ci(
+            o,
+            &[
+                "EntryRemainingCapacity",
+                "EntryBatteryCapacity",
+                "BatteryRemainingCapacityAtStart",
+                "StartRemainingCapacity",
+                "EntryEnergy",
+            ],
+        )
+        .or_else(|| {
+            find_meta(
+                &meta,
+                &[
+                    "Info.EntryRemainingCapacity",
+                    "Info.EntryBatteryCapacity",
+                    "EntryRemainingCapacity",
+                ],
             )
-        {
-            s.start = v.as_str().map(String::from);
-        } else if s.kind.is_none()
-            && (k.eq_ignore_ascii_case("type")
-                || k.eq_ignore_ascii_case("sessiontype")
-                || k.eq_ignore_ascii_case("state"))
-        {
-            s.kind = v
-                .as_str()
-                .map(String::from)
-                .or_else(|| num(v).map(|n| n.to_string()));
+        })
+        .and_then(|(_, v)| num(v));
+        let exit_cap = lookup_ci(
+            o,
+            &[
+                "ExitRemainingCapacity",
+                "ExitBatteryCapacity",
+                "BatteryRemainingCapacityAtEnd",
+                "EndRemainingCapacity",
+                "ExitEnergy",
+            ],
+        )
+        .or_else(|| {
+            find_meta(
+                &meta,
+                &[
+                    "Info.ExitRemainingCapacity",
+                    "Info.ExitBatteryCapacity",
+                    "ExitRemainingCapacity",
+                ],
+            )
+        })
+        .and_then(|(_, v)| num(v));
+        if let (Some(en), Some(ex)) = (entry_cap, exit_cap) {
+            relevant = true;
+            if en > ex && en > 0.0 {
+                s.energy_drain_mwh = Some(en - ex);
+            }
         }
     }
+
+    let full_charge = lookup_ci(
+        o,
+        &[
+            "FullChargeCapacity",
+            "EntryFullChargeCapacity",
+            "ExitFullChargeCapacity",
+            "BatteryFullChargeCapacityAtStart",
+            "StartFullChargeCapacity",
+        ],
+    )
+    .or_else(|| find_meta(&meta, &["Info.FullChargeCapacity", "FullChargeCapacity"]))
+    .and_then(|(_, v)| num(v))
+    .or(root_full_charge);
+
+    // 4. Explicit blockers / offenders first; only fall back to generic activators if absent.
+    let offender_arr = lookup_ci(
+        o,
+        &[
+            "TopBlockers",
+            "TopOffenders",
+            "Blockers",
+            "Offenders",
+            "TopComponents",
+        ],
+    )
+    .or_else(|| lookup_ci(o, &["Activators"]))
+    .and_then(|(_, v)| v.as_array());
+    if let Some(items) = offender_arr {
+        relevant = true;
+        s.offenders = items
+            .iter()
+            .filter_map(|i| i.as_object())
+            .filter_map(|obj| parse_offender(obj, dur_unit))
+            .collect();
+    }
+
     if !relevant {
         return None;
-    }
-    if s.drips_percent.is_none() {
-        if let (Some((k, lp)), Some(d)) = (low_power_time, s.duration_secs) {
-            let mut w = Vec::new();
-            let lp_secs = duration_secs(&k, lp, &mut w);
-            if d > 0.0 {
-                s.drips_percent = Some((lp_secs / d * 100.0).clamp(0.0, 100.0));
-            }
-        }
     }
     if let (Some(e), Some(fc), Some(d)) = (s.energy_drain_mwh, full_charge, s.duration_secs) {
         if fc > 0.0 && d > 0.0 {
@@ -332,30 +711,59 @@ fn as_session(o: &Map<String, Value>, warnings: &mut Vec<String>) -> Option<Slee
     Some(s)
 }
 
-fn walk(v: &Value, out: &mut Vec<SleepSession>, warnings: &mut Vec<String>) {
+fn find_root_full_charge(v: &Value) -> Option<f64> {
+    let obj = v.as_object()?;
+    if let Some((_, b)) = lookup_ci(obj, &["Battery", "Batteries"]) {
+        if let Some(bo) = b.as_object() {
+            if let Some((_, fc)) = lookup_ci(bo, &["FullChargeCapacity", "DesignCapacity"]) {
+                return num(fc);
+            }
+        } else if let Some(arr) = b.as_array() {
+            let sum: f64 = arr
+                .iter()
+                .filter_map(|i| i.as_object())
+                .filter_map(|bo| {
+                    lookup_ci(bo, &["FullChargeCapacity", "DesignCapacity"])
+                        .and_then(|(_, fc)| num(fc))
+                })
+                .sum();
+            if sum > 0.0 {
+                return Some(sum);
+            }
+        }
+    }
+    None
+}
+
+fn walk(
+    v: &Value,
+    root_full_charge: Option<f64>,
+    out: &mut Vec<SleepSession>,
+    warnings: &mut Vec<String>,
+) {
     match v {
         Value::Object(o) => {
-            if let Some(s) = as_session(o, warnings) {
+            if let Some(s) = as_session(o, root_full_charge, warnings) {
                 out.push(s);
                 return;
             }
             for child in o.values() {
-                walk(child, out, warnings);
+                walk(child, root_full_charge, out, warnings);
             }
         }
         Value::Array(a) => {
             for child in a {
-                walk(child, out, warnings);
+                walk(child, root_full_charge, out, warnings);
             }
         }
         _ => {}
     }
 }
 
-/// Aggregate offenders across sessions (by name; sums active seconds, keeps max percent).
-fn aggregate(sessions: &[SleepSession]) -> Vec<Offender> {
+/// Aggregate offenders strictly across sleep-like sessions (never Active / Shutdown sessions).
+pub(crate) fn aggregate_sleep_sessions(sessions: &[SleepSession]) -> Vec<Offender> {
     let mut agg: Vec<(Offender, usize)> = Vec::new();
-    for s in sessions {
+    for s in sessions.iter().filter(|s| is_sleep_like(s)) {
         for o in &s.offenders {
             match agg
                 .iter_mut()
@@ -407,18 +815,25 @@ pub fn parse_sleepstudy_xml(xml: &str) -> SleepStudyReport {
             return report;
         }
     };
+    // Priority-ordered lookup: iterate `names` in the outer loop so attribute order
+    // inside the XML element never changes which field wins (e.g. HwLowPowerStateTime
+    // always takes precedence over generic LowPowerStateTime).
     let attr_or_child = |node: roxmltree::Node, names: &[&str]| -> Option<(String, String)> {
-        for a in node.attributes() {
-            if names.iter().any(|n| a.name().eq_ignore_ascii_case(n)) {
-                return Some((a.name().to_string(), a.value().trim().to_string()));
+        for &want in names {
+            for a in node.attributes() {
+                if a.name().eq_ignore_ascii_case(want) {
+                    let val = a.value().trim().to_string();
+                    if !val.is_empty() {
+                        return Some((a.name().to_string(), val));
+                    }
+                }
             }
-        }
-        for c in node.children().filter(|c| c.is_element()) {
-            let tag = c.tag_name().name();
-            if names.iter().any(|n| tag.eq_ignore_ascii_case(n)) {
-                let txt = c.text().unwrap_or_default().trim().to_string();
-                if !txt.is_empty() {
-                    return Some((tag.to_string(), txt));
+            for c in node.children().filter(|c| c.is_element()) {
+                if c.tag_name().name().eq_ignore_ascii_case(want) {
+                    let txt = c.text().unwrap_or_default().trim().to_string();
+                    if !txt.is_empty() {
+                        return Some((c.tag_name().name().to_string(), txt));
+                    }
                 }
             }
         }
@@ -435,35 +850,46 @@ pub fn parse_sleepstudy_xml(xml: &str) -> SleepStudyReport {
         }
         let Some((dur_k, dur_v)) = attr_or_child(
             node,
-            &["Duration", "DurationSeconds", "DurationMs", "Duration100ns"],
+            &[
+                "DurationSeconds",
+                "DurationSecs",
+                "DurationMs",
+                "DurationUs",
+                "Duration100ns",
+                "Duration",
+            ],
         ) else {
             continue;
         };
-        let Ok(dur_num) = dur_v.parse::<f64>() else {
+        let dur_explicit = explicit_unit(&dur_k);
+        let Some((dur_s, dur_unit)) =
+            parse_duration_str(&dur_k, &dur_v, TimeUnit::Ticks100Ns, &mut report.warnings)
+        else {
             continue;
         };
-        let dur_s = duration_secs(&dur_k, dur_num, &mut report.warnings);
         let mut sess = SleepSession {
             duration_secs: Some(dur_s),
             start: attr_or_child(
                 node,
                 &[
-                    "EntryTimestamp",
                     "EntryTimestampLocal",
-                    "StartTime",
+                    "EntryTimestamp",
                     "StartTimeLocal",
+                    "StartTime",
                 ],
             )
             .map(|(_, v)| v),
             kind: attr_or_child(node, &["Type", "SessionType", "State", "Name"]).map(|(_, v)| v),
             ..Default::default()
         };
+
+        // Hardware DRIPS: explicit percentage first, then HwLowPowerStateTime before generic LowPowerStateTime.
         if let Some((k, v)) = attr_or_child(
             node,
             &[
                 "HwDripsPercent",
-                "DripsPercent",
                 "HardwareDripsPercent",
+                "DripsPercent",
                 "LowPowerStateTimePercent",
             ],
         ) {
@@ -473,41 +899,111 @@ pub fn parse_sleepstudy_xml(xml: &str) -> SleepStudyReport {
         } else if let Some((k, v)) = attr_or_child(
             node,
             &[
-                "LowPowerStateTime",
+                "HwLowPowerStateTime100ns",
                 "HwLowPowerStateTime",
-                "DripsTime",
                 "HwDripsTime",
+                "LowPowerStateTime100ns",
+                "LowPowerStateTime",
+                "DripsTime",
             ],
         ) {
-            if let Ok(x) = v.parse::<f64>() {
-                let mut w = Vec::new();
-                let lp = duration_secs(&k, x, &mut w);
-                if dur_s > 0.0 {
-                    sess.drips_percent = Some((lp / dur_s * 100.0).clamp(0.0, 100.0));
+            let lp_explicit = explicit_unit(&k);
+            // If duration had an explicit unit (or ISO) while low-power time has none, refuse to guess.
+            if (dur_explicit != TimeUnit::Unknown || parse_iso_duration(&dur_v).is_some())
+                && lp_explicit == TimeUnit::Unknown
+                && parse_iso_duration(&v).is_none()
+            {
+                let w = format!(
+                    "SleepStudy XML {k:?} has no explicit unit while {dur_k:?} does; skipped DRIPS% derivation"
+                );
+                if !report.warnings.contains(&w) {
+                    report.warnings.push(w);
+                }
+            } else if let Some((lp_s, _)) =
+                parse_duration_str(&k, &v, dur_unit, &mut report.warnings)
+            {
+                if dur_s > 0.0 && lp_s <= dur_s * 1.02 {
+                    sess.drips_percent = Some((lp_s / dur_s * 100.0).clamp(0.0, 100.0));
                 }
             }
         }
+
+        // Software DRIPS read independently.
         if let Some((k, v)) = attr_or_child(node, &["SwDripsPercent", "SoftwareDripsPercent"]) {
             if let Ok(x) = v.trim_end_matches('%').trim().parse::<f64>() {
                 sess.sw_drips_percent = Some(percent(&k, x));
             }
-        }
-        if let Some((_, v)) = attr_or_child(
+        } else if let Some((k, v)) = attr_or_child(
             node,
             &[
-                "EnergyChange",
-                "EnergyDrain",
+                "SwLowPowerStateTime100ns",
+                "SwLowPowerStateTime",
+                "SwDripsTime",
+            ],
+        ) {
+            if let Some((sw_s, _)) = parse_duration_str(&k, &v, dur_unit, &mut report.warnings) {
+                if dur_s > 0.0 && sw_s <= dur_s * 1.02 {
+                    sess.sw_drips_percent = Some((sw_s / dur_s * 100.0).clamp(0.0, 100.0));
+                }
+            }
+        }
+
+        let on_ac = attr_or_child(node, &["OnAc", "AcOnline", "EntryOnAc"])
+            .map(|(_, v)| v.eq_ignore_ascii_case("true") || v == "1");
+        if let Some((k, v)) = attr_or_child(
+            node,
+            &[
                 "EnergyDrainMWh",
+                "EnergyDrain",
                 "DischargedEnergy",
+                "EnergyChange",
             ],
         ) {
             if let Ok(x) = v.parse::<f64>() {
-                sess.energy_drain_mwh = Some(x.abs());
+                if key_has(&k, &["change"]) {
+                    if x < 0.0 && on_ac != Some(true) {
+                        sess.energy_drain_mwh = Some(-x);
+                    }
+                } else {
+                    sess.energy_drain_mwh = Some(x.abs());
+                }
+            }
+        } else if on_ac != Some(true) {
+            let entry_cap = attr_or_child(
+                node,
+                &[
+                    "EntryRemainingCapacity",
+                    "EntryBatteryCapacity",
+                    "StartRemainingCapacity",
+                ],
+            )
+            .and_then(|(_, v)| v.parse::<f64>().ok());
+            let exit_cap = attr_or_child(
+                node,
+                &[
+                    "ExitRemainingCapacity",
+                    "ExitBatteryCapacity",
+                    "EndRemainingCapacity",
+                ],
+            )
+            .and_then(|(_, v)| v.parse::<f64>().ok());
+            if let (Some(en), Some(ex)) = (entry_cap, exit_cap) {
+                if en > ex && en > 0.0 {
+                    sess.energy_drain_mwh = Some(en - ex);
+                }
             }
         }
+
         if let (Some(e), Some((_, fc_s))) = (
             sess.energy_drain_mwh,
-            attr_or_child(node, &["FullChargeCapacity", "StartFullChargeCapacity"]),
+            attr_or_child(
+                node,
+                &[
+                    "FullChargeCapacity",
+                    "EntryFullChargeCapacity",
+                    "StartFullChargeCapacity",
+                ],
+            ),
         ) {
             if let Ok(fc) = fc_s.parse::<f64>() {
                 if fc > 0.0 && dur_s > 0.0 {
@@ -515,13 +1011,19 @@ pub fn parse_sleepstudy_xml(xml: &str) -> SleepStudyReport {
                 }
             }
         }
+
+        // Collect explicit TopBlocker/TopOffender/Blocker/Offender elements first;
+        // only fall back to generic Activator elements if no explicit blockers are present.
+        let mut explicit_blockers = Vec::new();
+        let mut fallback_activators = Vec::new();
         for desc in node.descendants().filter(|n| n.is_element()) {
             let dt = desc.tag_name().name();
-            if !(dt.eq_ignore_ascii_case("TopOffender")
+            let is_blocker = dt.eq_ignore_ascii_case("TopBlocker")
+                || dt.eq_ignore_ascii_case("TopOffender")
                 || dt.eq_ignore_ascii_case("Offender")
-                || dt.eq_ignore_ascii_case("Blocker")
-                || dt.eq_ignore_ascii_case("Activator"))
-            {
+                || dt.eq_ignore_ascii_case("Blocker");
+            let is_activator = dt.eq_ignore_ascii_case("Activator");
+            if !is_blocker && !is_activator {
                 continue;
             }
             let Some((_, name)) = attr_or_child(
@@ -541,29 +1043,41 @@ pub fn parse_sleepstudy_xml(xml: &str) -> SleepStudyReport {
                 continue;
             }
             let active_percent =
-                attr_or_child(desc, &["ActivePercent", "Percent", "ActiveTimePercent"])
+                attr_or_child(desc, &["ActivePercent", "ActiveTimePercent", "Percent"])
                     .and_then(|(_, v)| v.trim_end_matches('%').trim().parse::<f64>().ok());
             let active_secs = attr_or_child(
                 desc,
                 &[
-                    "ActiveTime",
                     "ActiveTimeSeconds",
-                    "Duration",
                     "ActiveTimeMs",
+                    "ActiveTimeUs",
+                    "ActiveTime100ns",
+                    "ActiveTime",
+                    "Duration",
                 ],
             )
             .and_then(|(k, v)| {
                 let mut w = Vec::new();
-                v.parse::<f64>().ok().map(|x| duration_secs(&k, x, &mut w))
+                parse_duration_str(&k, &v, dur_unit, &mut w).map(|(s, _)| s)
             });
             let kind = attr_or_child(desc, &["Type", "Category", "Kind"]).map(|(_, v)| v);
-            sess.offenders.push(Offender {
+            let off = Offender {
                 name,
                 kind,
                 active_percent,
                 active_secs,
-            });
+            };
+            if is_blocker {
+                explicit_blockers.push(off);
+            } else {
+                fallback_activators.push(off);
+            }
         }
+        sess.offenders = if !explicit_blockers.is_empty() {
+            explicit_blockers
+        } else {
+            fallback_activators
+        };
         report.sessions.push(sess);
     }
     if report.sessions.is_empty() {
@@ -571,7 +1085,7 @@ pub fn parse_sleepstudy_xml(xml: &str) -> SleepStudyReport {
             .warnings
             .push("SleepStudy XML parsed but no ScenarioInstance sessions were found".into());
     }
-    report.top_offenders = aggregate(&report.sessions);
+    report.top_offenders = aggregate_sleep_sessions(&report.sessions);
     report
 }
 
@@ -594,7 +1108,8 @@ pub fn parse_sleepstudy_html(html: &str) -> SleepStudyReport {
     match extract_embedded_json(html) {
         Some((value, method)) => {
             report.parse_method = method;
-            walk(&value, &mut report.sessions, &mut report.warnings);
+            let root_fc = find_root_full_charge(&value);
+            walk(&value, root_fc, &mut report.sessions, &mut report.warnings);
             if report.sessions.is_empty() {
                 report.warnings.push("embedded data found but no session-like objects recognized; the report schema may have changed".into());
             }
@@ -606,6 +1121,6 @@ pub fn parse_sleepstudy_html(html: &str) -> SleepStudyReport {
                 .push("no embedded JSON data found in the SleepStudy report".into());
         }
     }
-    report.top_offenders = aggregate(&report.sessions);
+    report.top_offenders = aggregate_sleep_sessions(&report.sessions);
     report
 }

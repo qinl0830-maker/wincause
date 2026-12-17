@@ -58,8 +58,13 @@ fn render_xml(event: EVT_HANDLE, buf: &mut Vec<u16>) -> Result<String> {
     }
 }
 
-/// Query one channel with an XPath filter (newest first).
-fn query_channel(channel: &str, xpath: &str, warnings: &mut Vec<String>) -> Result<Vec<WinEvent>> {
+/// Query one channel chunk with an XPath filter (newest first).
+fn query_channel(
+    channel: &str,
+    chunk_idx: usize,
+    xpath: &str,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<WinEvent>> {
     let ch = WideString::new(channel);
     let q = WideString::new(xpath);
     let results = unsafe {
@@ -70,23 +75,40 @@ fn query_channel(channel: &str, xpath: &str, warnings: &mut Vec<String>) -> Resu
             EvtQueryChannelPath.0 | EvtQueryReverseDirection.0,
         )
     }
-    .map_err(|e| WinError::Api(format!("EvtQuery({channel}): {e}")))?;
+    .map_err(|e| WinError::Api(format!("EvtQuery({channel} chunk {chunk_idx}): {e}")))?;
     let results = Handle(results);
-    let mut out = Vec::new();
+    let mut out: Vec<WinEvent> = Vec::new();
     let mut buf = vec![0u16; 32 * 1024];
     let mut parse_errors = 0usize;
     let mut timeouts = 0u32;
     loop {
+        let remaining = MAX_PER_CHANNEL.saturating_sub(out.len());
+        if remaining == 0 {
+            let oldest = out
+                .iter()
+                .map(|e| e.time)
+                .min()
+                .map(|t| format!(" (oldest fetched: {})", t.format("%Y-%m-%d %H:%M UTC")))
+                .unwrap_or_default();
+            warnings.push(format!(
+                "{channel} (chunk {chunk_idx}): hit {MAX_PER_CHANNEL}-event cap{oldest}; older events in this chunk were not read"
+            ));
+            break;
+        }
         let mut raw = [0isize; BATCH];
+        let want = BATCH.min(remaining);
         let mut returned = 0u32;
-        let next = unsafe { EvtNext(results.0, &mut raw, 10_000, 0, &mut returned) };
+        let next = unsafe { EvtNext(results.0, &mut raw[..want], 10_000, 0, &mut returned) };
         if let Err(e) = next {
             if e.code() == ERROR_TIMEOUT.to_hresult() && timeouts < 3 {
                 timeouts += 1;
                 continue;
             }
             if e.code() != ERROR_NO_MORE_ITEMS.to_hresult() {
-                warnings.push(format!("EvtNext({channel}): {e}"));
+                warnings.push(format!(
+                    "EvtNext({channel} chunk {chunk_idx}): {e} (partial results: {} events)",
+                    out.len()
+                ));
             }
             break;
         }
@@ -98,38 +120,50 @@ fn query_channel(channel: &str, xpath: &str, warnings: &mut Vec<String>) -> Resu
                 _ => parse_errors += 1,
             }
         }
-        if out.len() >= MAX_PER_CHANNEL {
-            warnings.push(format!(
-                "{channel}: stopped after {MAX_PER_CHANNEL} matching events"
-            ));
-            break;
-        }
     }
     if parse_errors > 0 {
         warnings.push(format!(
-            "{channel}: {parse_errors} event(s) could not be rendered or parsed"
+            "{channel} (chunk {chunk_idx}): {parse_errors} event(s) could not be rendered or parsed"
         ));
     }
     Ok(out)
 }
 
 pub fn query_events(window_days: u32) -> Result<(Vec<WinEvent>, Vec<String>)> {
-    let window_ms = u64::from(window_days.max(1)) * 24 * 3600 * 1000;
+    let days = window_days.clamp(1, 3650);
+    let window_ms = u64::from(days) * 24 * 3600 * 1000;
     let mut warnings = Vec::new();
     let mut all = Vec::new();
     let mut seen_records = std::collections::BTreeSet::new();
-    for (channel, xpath) in xpath_queries_chunked(window_ms) {
-        match query_channel(channel, &xpath, &mut warnings) {
+    let queries = xpath_queries_chunked(window_ms);
+    let total = queries.len();
+    let mut failed = 0usize;
+    let mut last_err = None;
+    for (idx, (channel, xpath)) in queries.into_iter().enumerate() {
+        match query_channel(channel, idx + 1, &xpath, &mut warnings) {
             Ok(v) => {
                 for ev in v {
-                    let key = (ev.channel.clone(), ev.record_id);
+                    let key = (
+                        ev.computer.clone().unwrap_or_default().to_ascii_lowercase(),
+                        ev.channel.clone(),
+                        ev.record_id,
+                    );
                     if ev.record_id.is_none() || seen_records.insert(key) {
                         all.push(ev);
                     }
                 }
             }
-            Err(e) => warnings.push(e.to_string()),
+            Err(e) => {
+                failed += 1;
+                warnings.push(e.to_string());
+                last_err = Some(e);
+            }
         }
+    }
+    if failed == total && total > 0 {
+        return Err(
+            last_err.unwrap_or_else(|| WinError::Api("all event log queries failed".into()))
+        );
     }
     Ok((all, warnings))
 }

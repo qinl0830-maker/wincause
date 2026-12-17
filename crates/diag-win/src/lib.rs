@@ -10,7 +10,7 @@
 
 use std::path::{Path, PathBuf};
 
-use diag_core::fix::{CommandLine, FixAction};
+use diag_core::fix::{CommandLine, CrashDumpState, FixAction};
 use diag_core::power::SleepCapabilities;
 use diag_core::redact::RedactionContext;
 use diag_core::symbols::SymbolAnalysis;
@@ -65,21 +65,64 @@ pub struct SymbolOptions {
 }
 
 impl SymbolOptions {
-    /// `srv*<cache>*https://msdl.microsoft.com/download/symbols` when network is allowed,
-    /// `<cache>` only otherwise.
-    pub fn effective_symbol_path(&self) -> String {
+    /// Validate and resolve the debugger symbol path.
+    ///
+    /// When `allow_network == false`, refuses symbol server syntax (`srv*`, `symsrv*`,
+    /// `cache*`, `*`), URLs (`http://`, `https://`, `ftp://`), and UNC paths (`\\`),
+    /// returning a plain local directory path instead of `srv*<cache>`.
+    pub fn effective_symbol_path(&self) -> Result<String> {
         if let Some(p) = &self.symbol_path {
-            return p.clone();
+            let trimmed = p.trim();
+            if trimmed.is_empty() {
+                return Err(WinError::Api("symbol path must not be empty".into()));
+            }
+            if !self.allow_network {
+                validate_offline_symbol_path(trimmed)?;
+            }
+            return Ok(trimmed.to_string());
         }
         if self.allow_network {
-            format!(
+            Ok(format!(
                 "srv*{}*https://msdl.microsoft.com/download/symbols",
                 self.cache_dir.display()
-            )
+            ))
         } else {
-            format!("srv*{}", self.cache_dir.display())
+            let local = self.cache_dir.display().to_string();
+            validate_offline_symbol_path(&local)?;
+            Ok(local)
         }
     }
+}
+
+/// Reject any symbol-path entry that could initiate network or UNC I/O without `--symbols`.
+pub fn validate_offline_symbol_path(path: &str) -> Result<()> {
+    let segments: Vec<&str> = path
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segments.is_empty() {
+        return Err(WinError::Api("offline symbol path is empty".into()));
+    }
+    for seg in segments {
+        let low = seg.to_ascii_lowercase();
+        if seg.contains('*')
+            || low.starts_with("srv")
+            || low.starts_with("symsrv")
+            || low.starts_with("cache")
+            || low.starts_with("http://")
+            || low.starts_with("https://")
+            || low.starts_with("ftp://")
+            || low.contains("://")
+            || seg.starts_with(r"\\")
+            || seg.starts_with("//")
+        {
+            return Err(WinError::Api(format!(
+                "refusing remote/symbol-server path {seg:?} without explicit --symbols network opt-in"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Result of running one command line of a fix.
@@ -162,6 +205,20 @@ pub fn query_events(window_days: u32) -> Result<(Vec<WinEvent>, Vec<String>)> {
 /// Best-effort hardware/OS summary (registry + memory status).
 pub fn system_summary() -> Result<SystemSummary> {
     win_or_unsupported!(Ok(win::sysinfo::system_summary()))
+}
+
+/// `CrashControl\CrashDumpEnabled` as a typed state (Present / Missing / Unknown).
+pub fn crash_dump_state() -> CrashDumpState {
+    #[cfg(windows)]
+    {
+        win::sysinfo::crash_dump_state()
+    }
+    #[cfg(not(windows))]
+    {
+        CrashDumpState::Unknown {
+            reason: Some("not running on Windows".into()),
+        }
+    }
 }
 
 /// `CrashControl\CrashDumpEnabled`.
@@ -275,13 +332,32 @@ pub fn execute_fix(action: &FixAction) -> Result<FixOutcome> {
     win_or_unsupported!(win::fix::execute(action))
 }
 
-/// Run undo command lines from the journal (already confirmed by the user).
+/// Run trusted undo for a journal entry ID stored in the protected admin journal.
+pub fn undo_fix_entry(entry_id: &str) -> Result<FixOutcome> {
+    let _ = entry_id;
+    win_or_unsupported!(win::fix::undo_entry(entry_id))
+}
+
+/// Run undo command lines (validated by `validate_undo_command`; already confirmed by the user).
 pub fn execute_commands(cmds: &[CommandLine], requires_admin: bool) -> Result<Vec<CommandResult>> {
     let _ = (cmds, requires_admin);
     win_or_unsupported!(win::fix::run_all(cmds, requires_admin))
 }
 
-/// Directory for wincause state (journal, backups, symbol cache).
+/// Protected machine-wide directory for admin fix journals and registry backups.
+/// On Windows this lives under `%ProgramData%\wincause` (writable only by Admins/SYSTEM).
+pub fn admin_state_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        win::fix::admin_state_dir()
+    }
+    #[cfg(not(windows))]
+    {
+        state_dir()
+    }
+}
+
+/// Directory for per-user wincause state (symbol cache, non-admin files).
 pub fn state_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -291,8 +367,74 @@ pub fn state_dir() -> PathBuf {
     base.join("wincause")
 }
 
+/// Decode an offline text file: respects UTF-8 / UTF-16 BOMs, tries strict UTF-8,
+/// and on Windows falls back to the system OEM code page (e.g. CP936) before lossy UTF-8 (G2).
+/// Returns `(decoded_text, had_lossy_replacement)`.
+pub fn decode_text_file(bytes: &[u8]) -> (String, bool) {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF])
+        || bytes.starts_with(&[0xFF, 0xFE])
+        || bytes.starts_with(&[0xFE, 0xFF])
+    {
+        return diag_core::text::decode_text_checked(bytes);
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return (s.to_string(), false);
+    }
+    #[cfg(windows)]
+    {
+        let decoded = win::decode_oem(bytes);
+        let lossy = decoded.contains('\u{FFFD}');
+        (decoded, lossy)
+    }
+    #[cfg(not(windows))]
+    {
+        diag_core::text::decode_text_checked(bytes)
+    }
+}
+
 /// Redaction context from the current environment (user, computer, domain,
 /// OneDrive org name, sensitive variables).
 pub fn redaction_context() -> RedactionContext {
     RedactionContext::from_env(std::env::vars())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offline_symbol_path_rejects_remote_and_srv_syntax() {
+        let base = SymbolOptions {
+            allow_network: false,
+            cache_dir: PathBuf::from(r"C:\Symbols\Cache"),
+            symbol_path: None,
+            debugger: None,
+            timeout_secs: 30,
+        };
+        assert_eq!(
+            base.effective_symbol_path().unwrap(),
+            r"C:\Symbols\Cache",
+            "offline default must be plain local dir, not srv*"
+        );
+        for bad in [
+            "srv*C:\\cache*https://msdl.microsoft.com/download/symbols",
+            "symsrv*symsrv.dll*C:\\cache",
+            "cache*C:\\cache",
+            "https://example.com/symbols",
+            r"\\fileserver\symbols",
+        ] {
+            let mut o = base.clone();
+            o.symbol_path = Some(bad.into());
+            assert!(
+                o.effective_symbol_path().is_err(),
+                "S9: offline mode must reject {bad:?}"
+            );
+        }
+        let mut net = base.clone();
+        net.allow_network = true;
+        assert!(net
+            .effective_symbol_path()
+            .unwrap()
+            .starts_with("srv*C:\\Symbols\\Cache*https://msdl.microsoft.com"));
+    }
 }

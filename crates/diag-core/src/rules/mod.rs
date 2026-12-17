@@ -154,16 +154,30 @@ impl RuleSet {
 
     /// Evaluate all rules over all incidents.
     pub fn evaluate(&self, incidents: &[Incident]) -> Vec<Finding> {
+        self.evaluate_with_chains(incidents, &[])
+    }
+
+    /// Evaluate all rules over all incidents using the canonical crash-chain pairing
+    /// table so `dump_bug_check` reflects actual 1-to-1 dump pairing (I4).
+    pub fn evaluate_with_chains(
+        &self,
+        incidents: &[Incident],
+        chains: &[CrashChain],
+    ) -> Vec<Finding> {
         let mut findings: Vec<Finding> = Vec::new();
         for inc in incidents {
-            let related = related_tags(incidents, inc);
+            let related = related_tags_with_chains(incidents, inc, chains);
             let facts = inc.facts();
+            let num_facts = inc.numeric_facts();
             let mut matched = false;
             let mut matched_bugcheck = false;
             for c in self.rules.iter().filter(|c| !c.rule.fallback) {
-                if matches(c, inc, &facts, &related) {
+                if matches(c, inc, &facts, &num_facts, &related) {
                     matched = true;
-                    if c.rule.when.bugcheck.is_some() {
+                    // Custom rules matching `when.facts.bugcheck_code` also explain the bug check (G8).
+                    if c.rule.when.bugcheck.is_some()
+                        || c.rule.when.facts.contains_key("bugcheck_code")
+                    {
                         matched_bugcheck = true;
                     }
                     push_finding(&mut findings, c, inc, &facts, &related);
@@ -174,7 +188,7 @@ impl RuleSet {
                     .rules
                     .iter()
                     .filter(|c| c.rule.fallback)
-                    .find(|c| matches(c, inc, &facts, &related))
+                    .find(|c| matches(c, inc, &facts, &num_facts, &related))
                 {
                     push_finding(&mut findings, c, inc, &facts, &related);
                 }
@@ -189,7 +203,7 @@ impl RuleSet {
                             && (c.rule.when.bugcheck.is_some()
                                 || c.rule.when.facts.contains_key("bugcheck_code"))
                     })
-                    .find(|c| matches(c, inc, &facts, &related))
+                    .find(|c| matches(c, inc, &facts, &num_facts, &related))
                 {
                     push_finding(&mut findings, c, inc, &facts, &related);
                 }
@@ -204,60 +218,134 @@ impl RuleSet {
     }
 }
 
-/// Kinds of incidents near `inc`: 15 min before to 30 min after, plus
-/// `driver_change_72h` / `update_72h` for changes in the 72 h before.
+fn hosts_match(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
+        _ => true,
+    }
+}
+
+fn times_of(i: &Incident) -> Vec<chrono::DateTime<chrono::Utc>> {
+    if i.occurrence_times.is_empty() {
+        vec![i.time]
+    } else {
+        i.occurrence_times.clone()
+    }
+}
+
+/// Kinds of incidents near `inc`: 15 min before to 30 min after (expanding `occurrence_times`
+/// on BOTH sides), plus `driver_change_72h` / `update_72h` for successful changes in the 72 h before.
 pub fn related_tags(incidents: &[Incident], inc: &Incident) -> BTreeSet<String> {
+    related_tags_with_chains(incidents, inc, &[])
+}
+
+pub fn related_tags_with_chains(
+    incidents: &[Incident],
+    inc: &Incident,
+    chains: &[CrashChain],
+) -> BTreeSet<String> {
     let mut tags = BTreeSet::new();
     if inc.snapshot {
         return tags;
     }
-    let (from, to) = (
-        inc.time - Duration::minutes(15),
-        inc.time + Duration::minutes(30),
-    );
-    for o in incidents.iter().filter(|o| o.id != inc.id && !o.snapshot) {
-        let near = if o.occurrence_times.is_empty() {
-            let end = o.last_seen.unwrap_or(o.time);
-            end >= from && o.time <= to
-        } else {
-            o.occurrence_times.iter().any(|&t| t >= from && t <= to)
-        };
-        if near {
-            tags.insert(o.kind.tag().to_string());
-            if matches!(
-                o.kind,
-                IncidentKind::BugCheck {
-                    source: BugCheckSource::DumpFile,
-                    ..
-                }
-            ) {
+    let inc_times = times_of(inc);
+    let inc_bc = bugcheck_of(inc);
+
+    // If canonical chains exist, derive `dump_bug_check` STRICTLY from the same paired chain (I4).
+    if !chains.is_empty() {
+        if let Some(chain) = chains.iter().find(|c| c.markers.contains(&inc.id)) {
+            let has_paired_dump = chain.markers.iter().any(|&mid| {
+                mid != inc.id
+                    && incidents.iter().any(|o| {
+                        o.id == mid
+                            && matches!(
+                                o.kind,
+                                IncidentKind::BugCheck {
+                                    source: BugCheckSource::DumpFile,
+                                    live_dump: false,
+                                    ..
+                                }
+                            )
+                    })
+            });
+            if has_paired_dump {
+                tags.insert("bug_check".into());
                 tags.insert("dump_bug_check".into());
             }
         }
-        // Also recognize an earlier dump file paired with an overnight reboot KP41
-        // when they share the same non-zero bug check code within 24 h.
-        if matches!(
-            o.kind,
-            IncidentKind::BugCheck {
-                source: BugCheckSource::DumpFile,
-                ..
+    }
+
+    let min_t = *inc_times.iter().min().unwrap_or(&inc.time);
+    let max_t = *inc_times.iter().max().unwrap_or(&inc.time);
+    for o in incidents.iter().filter(|o| o.id != inc.id && !o.snapshot) {
+        if !hosts_match(inc.source_host.as_deref(), o.source_host.as_deref()) {
+            continue;
+        }
+        let o_times = times_of(o);
+        let near = inc_times.iter().any(|&it| {
+            let from = it - Duration::minutes(15);
+            let to = it + Duration::minutes(30);
+            o_times.iter().any(|&ot| ot >= from && ot <= to)
+        });
+        if near {
+            tags.insert(o.kind.tag().to_string());
+            if let IncidentKind::WerReport { event_name, p1 } = &o.kind {
+                if event_name.eq_ignore_ascii_case("LiveKernelEvent")
+                    && p1
+                        .as_deref()
+                        .map(|p| p.eq_ignore_ascii_case("141") || p.eq_ignore_ascii_case("117"))
+                        .unwrap_or(false)
+                {
+                    tags.insert("wer_livekernel_gpu".into());
+                }
             }
-        ) && o.time <= inc.time
+            // When evaluating without canonical chains, only treat a nearby dump as
+            // `dump_bug_check` if it is a non-live dump with matching bug check code (I4).
+            if chains.is_empty()
+                && matches!(
+                    o.kind,
+                    IncidentKind::BugCheck {
+                        source: BugCheckSource::DumpFile,
+                        live_dump: false,
+                        ..
+                    }
+                )
+            {
+                let code_ok = match (bugcheck_of(o), inc_bc) {
+                    (Some((a, _)), Some((b, _))) => a == b,
+                    _ => true,
+                };
+                if code_ok {
+                    tags.insert("dump_bug_check".into());
+                }
+            }
+        }
+        // Without canonical chains, also recognize an earlier same-code dump within 24 h.
+        if chains.is_empty()
+            && matches!(
+                o.kind,
+                IncidentKind::BugCheck {
+                    source: BugCheckSource::DumpFile,
+                    live_dump: false,
+                    ..
+                }
+            )
+            && o.time <= inc.time
             && inc.time - o.time <= Duration::hours(24)
         {
-            if let (Some((a, _)), Some((b, _))) = (bugcheck_of(o), bugcheck_of(inc)) {
+            if let (Some((a, _)), Some((b, _))) = (bugcheck_of(o), inc_bc) {
                 if a == b {
                     tags.insert("bug_check".into());
                     tags.insert("dump_bug_check".into());
                 }
             }
         }
-        if o.time <= inc.time && o.time >= inc.time - Duration::hours(72) {
+        if o.time <= max_t && o.time >= min_t - Duration::hours(72) {
             match o.kind {
-                IncidentKind::DriverChange { .. } => {
+                IncidentKind::DriverChange { success: true, .. } => {
                     tags.insert("driver_change_72h".into());
                 }
-                IncidentKind::UpdateInstalled { .. } => {
+                IncidentKind::UpdateInstalled { success: true, .. } => {
                     tags.insert("update_72h".into());
                 }
                 _ => {}
@@ -287,6 +375,7 @@ fn matches(
     c: &Compiled,
     inc: &Incident,
     facts: &BTreeMap<&'static str, String>,
+    num_facts: &BTreeMap<&'static str, f64>,
     related: &BTreeSet<String>,
 ) -> bool {
     let r = &c.rule;
@@ -327,14 +416,23 @@ fn matches(
             _ => return false,
         }
     }
+    // Compare unrounded numeric values first so display formatting never flips thresholds (I15).
     for (fact, lim) in &w.num_lt {
-        match facts.get(fact.as_str()).and_then(|v| v.parse::<f64>().ok()) {
+        let val = num_facts
+            .get(fact.as_str())
+            .copied()
+            .or_else(|| facts.get(fact.as_str()).and_then(|v| v.parse::<f64>().ok()));
+        match val {
             Some(v) if v < *lim => {}
             _ => return false,
         }
     }
     for (fact, lim) in &w.num_gt {
-        match facts.get(fact.as_str()).and_then(|v| v.parse::<f64>().ok()) {
+        let val = num_facts
+            .get(fact.as_str())
+            .copied()
+            .or_else(|| facts.get(fact.as_str()).and_then(|v| v.parse::<f64>().ok()));
+        match val {
             Some(v) if v > *lim => {}
             _ => return false,
         }
@@ -425,10 +523,12 @@ fn push_finding(
         extra.push(format!("debugger (symbols) blames: {m}"));
     }
 
-    if let Some(f) = findings
-        .iter_mut()
-        .find(|f| f.rule_id == r.id && f.title == title)
-    {
+    // Never merge a SymbolVerified finding with an OfflineQuickCheck / EventLog finding:
+    // offline candidates must stay isolated and capped at Medium regardless of other crashes.
+    let inc_sym = inc.tier == EvidenceTier::SymbolVerified;
+    if let Some(f) = findings.iter_mut().find(|f| {
+        f.rule_id == r.id && f.title == title && (f.tier == EvidenceTier::SymbolVerified) == inc_sym
+    }) {
         if !f.incident_ids.contains(&inc.id) {
             f.incident_ids.push(inc.id);
         }
@@ -440,9 +540,7 @@ fn push_finding(
                 f.evidence.push(e);
             }
         }
-        if inc.tier == EvidenceTier::SymbolVerified
-            || (is_offline_tier(inc.tier) && f.tier != EvidenceTier::SymbolVerified)
-        {
+        if is_offline_tier(inc.tier) && !inc_sym {
             f.tier = inc.tier;
         }
         if confidence > f.confidence {

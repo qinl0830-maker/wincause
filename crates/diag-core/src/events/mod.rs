@@ -120,9 +120,27 @@ pub fn parse_event_xml(xml: &str) -> Result<WinEvent, EventParseError> {
     event_from_node(ev)
 }
 
+/// Find all `<Event` element start positions where `<Event` is immediately followed by
+/// whitespace or `>` (so `<Events>` is NEVER matched as `<Event`) (G6).
+fn event_open_positions(s: &str) -> Vec<usize> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut from = 0usize;
+    while let Some(rel) = s[from..].find("<Event") {
+        let pos = from + rel;
+        let after = pos + "<Event".len();
+        if matches!(bytes.get(after), Some(b'>' | b' ' | b'\t' | b'\r' | b'\n')) {
+            out.push(pos);
+        }
+        from = after;
+    }
+    out
+}
+
 /// Parse text containing many `<Event>` elements (e.g. `wevtutil qe ... /f:xml`, which
 /// prints events back to back without a root element, or an `<Events>` export).
-/// Malformed individual events are returned as errors without aborting the rest.
+/// Malformed or truncated individual events are returned as errors without losing
+/// valid events before or after them.
 pub fn parse_events_xml_multi(text: &str) -> Vec<Result<WinEvent, EventParseError>> {
     let mut body = text.trim_start_matches('\u{feff}').trim();
     if body.starts_with("<?xml") {
@@ -138,14 +156,22 @@ pub fn parse_events_xml_multi(text: &str) -> Vec<Result<WinEvent, EventParseErro
             .map(event_from_node)
             .collect(),
         Err(_) => {
-            // Fall back to splitting on </Event> so one broken record does not lose the file.
-            body.split_inclusive("</Event>")
-                .filter(|chunk| chunk.contains("<Event"))
-                .map(|chunk| {
-                    let start = chunk.find("<Event").unwrap_or(0);
-                    parse_event_xml(&chunk[start..])
-                })
-                .collect()
+            // Fall back to exact `<Event[ >\t\r\n]` .. `</Event>` boundaries so `<Events>`
+            // wrappers and truncated mid-file records do not discard valid events (G6).
+            let mut out = Vec::new();
+            for chunk in body.split_inclusive("</Event>") {
+                let opens = event_open_positions(chunk);
+                if opens.is_empty() {
+                    continue;
+                }
+                // Any earlier `<Event` before the last one in this chunk lacked a `</Event>`.
+                for w in opens.windows(2) {
+                    out.push(parse_event_xml(&chunk[w[0]..w[1]]));
+                }
+                let last_start = *opens.last().unwrap();
+                out.push(parse_event_xml(&chunk[last_start..]));
+            }
+            out
         }
     }
 }

@@ -185,14 +185,11 @@ pub struct DumpAnalysis {
 
 impl DumpAnalysis {
     /// Most likely non-Microsoft module according to the offline ranking.
-    /// Avoids elevating a lone 1-hit raw stack scan above stronger evidence.
+    /// Pure raw stack scan heuristics never become the top candidate (I3).
     pub fn top_candidate(&self) -> Option<&CulpritCandidate> {
-        self.candidates.iter().find(|c| {
-            !c.microsoft_core
-                && (c.tier != EvidenceTier::StackScanHeuristic
-                    || c.recently_changed
-                    || c.score >= 20)
-        })
+        self.candidates
+            .iter()
+            .find(|c| !c.microsoft_core && c.tier != EvidenceTier::StackScanHeuristic)
     }
 }
 
@@ -267,14 +264,22 @@ pub fn parse_header(b: &[u8]) -> Result<DumpHeader, DumpError> {
     })
 }
 
-/// Read a `DUMP_STRING` { u32 LengthInChars; WCHAR Buffer[] }.
-fn read_dump_string(b: &[u8], off: usize) -> Option<String> {
+/// Read a `DUMP_STRING` { u32 LengthInChars; WCHAR Buffer[] }, verifying the entire
+/// length field and UTF-16 payload stay strictly within `limit` (e.g. `pool_off + pool_size`).
+fn read_dump_string_bounded(b: &[u8], off: usize, limit: usize) -> Option<String> {
+    let bound = limit.min(b.len());
+    let start = off.checked_add(4)?;
+    if start > bound {
+        return None;
+    }
     let len = u32_at(b, off)? as usize;
     if len == 0 || len > 260 {
         return None;
     }
-    let start = off.checked_add(4)?;
     let end = start.checked_add(len.checked_mul(2)?)?;
+    if end > bound {
+        return None;
+    }
     let raw = b.get(start..end)?;
     let units: Vec<u16> = raw
         .as_chunks::<2>()
@@ -307,12 +312,23 @@ struct DriverListSpec {
 
 fn try_driver_stride(b: &[u8], spec: &DriverListSpec, stride: usize) -> Option<Vec<DriverEntry>> {
     let mut out = Vec::with_capacity(spec.count);
+    let pool_end = if spec.pool_size > 0 {
+        spec.pool_off.checked_add(spec.pool_size)?
+    } else {
+        b.len()
+    };
+    if pool_end > b.len() {
+        return None;
+    }
     for i in 0..spec.count {
         let e = spec.list_off.checked_add(i.checked_mul(stride)?)?;
+        let entry_end = e.checked_add(stride)?;
+        if entry_end > b.len() {
+            return None;
+        }
         let ldr = e.checked_add(L::DRV_LDR_ENTRY)?;
         let name_off = u32_at(b, e.checked_add(L::DRV_NAME_OFFSET)?)? as usize;
         let in_pool = if spec.pool_size > 0 {
-            let pool_end = spec.pool_off.checked_add(spec.pool_size)?;
             name_off >= spec.pool_off && name_off < pool_end
         } else {
             name_off >= spec.list_off && name_off < b.len()
@@ -320,7 +336,7 @@ fn try_driver_stride(b: &[u8], spec: &DriverListSpec, stride: usize) -> Option<V
         if !in_pool {
             return None;
         }
-        let name = read_dump_string(b, name_off)?;
+        let name = read_dump_string_bounded(b, name_off, pool_end)?;
         let base = u64_at(b, ldr + L::LDR_DLL_BASE)?;
         let size = u32_at(b, ldr + L::LDR_SIZE_OF_IMAGE)?;
         if base < L::KERNEL_SPACE_START || size == 0 || size > 0x1000_0000 {
@@ -506,6 +522,30 @@ fn parse_triage(b: &[u8], warnings: &mut Vec<String>) -> Option<TriageParts> {
         ));
     }
 
+    // Fail closed when the triage validity signature is missing: do not parse drivers
+    // or stack and do not emit module candidates from an unverified triage block (I2).
+    if valid_signature.is_none() {
+        notes.push(
+            "driver list and stack scan skipped because triage validity signature is missing"
+                .into(),
+        );
+        return Some((
+            TriageInfo {
+                service_pack_build: r32(L::T_SERVICE_PACK_BUILD),
+                size_of_dump,
+                valid_signature: None,
+                driver_count: r32(L::T_DRIVER_COUNT),
+                driver_entry_stride: None,
+                call_stack_size: r32(L::T_SIZE_OF_CALL_STACK),
+                top_of_stack: Hex64(u64_at(b, t + L::T_TOP_OF_STACK).unwrap_or(0)),
+                layout_notes: notes,
+            },
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        ));
+    }
+
     let spec = DriverListSpec {
         list_off: r32(L::T_DRIVER_LIST_OFFSET) as usize,
         count: r32(L::T_DRIVER_COUNT) as usize,
@@ -579,39 +619,59 @@ pub fn parse_kernel_dump(b: &[u8]) -> Result<KernelDump, DumpError> {
         warnings: Vec::new(),
     };
     if dump.header.dump_type == L::DUMP_TYPE_TRIAGE {
-        if let Some((t, d, u, s)) = parse_triage(b, &mut warnings) {
-            // Fall back to triage ContextOffset / ExceptionOffset if DUMP_HEADER64 left them zero.
-            let t_off = L::TRIAGE_HEADER_OFFSET;
-            if dump.header.context_rip.is_none() && dump.header.machine == "x64" {
-                let ctx_off = u32_at(b, t_off + L::T_CONTEXT_OFFSET).unwrap_or(0) as usize;
-                if ctx_off != 0 {
-                    if let Some(rip) = ctx_off
-                        .checked_add(L::CTX_RIP)
-                        .and_then(|o| u64_at(b, o))
-                        .filter(|&v| v != 0)
-                    {
-                        dump.header.context_rip = Some(Hex64(rip));
+        if dump.header.machine != "x64" {
+            warnings.push(
+                "skipping triage driver/stack layout parsing on non-x64 dump; only DUMP_HEADER64 fields were read"
+                    .into(),
+            );
+        } else if let Some((mut t, d, u, s)) = parse_triage(b, &mut warnings) {
+            if t.valid_signature.is_some() {
+                let t_off = L::TRIAGE_HEADER_OFFSET;
+                if dump.header.context_rip.is_none() {
+                    let ctx_off = u32_at(b, t_off + L::T_CONTEXT_OFFSET).unwrap_or(0) as usize;
+                    if ctx_off != 0 {
+                        if let Some(rip) = ctx_off
+                            .checked_add(L::CTX_RIP)
+                            .and_then(|o| u64_at(b, o))
+                            .filter(|&v| v >= L::KERNEL_SPACE_START)
+                        {
+                            dump.header.context_rip = Some(Hex64(rip));
+                            t.layout_notes
+                                .push("context RIP sourced from triage ContextOffset".into());
+                        }
                     }
                 }
-            }
-            if dump.header.exception_address.0 == 0 {
+                // Treat (exception_code, exception_address) as one atomic record:
+                // only fall back to triage ExceptionOffset when BOTH header fields are zero,
+                // never mixing a header code with a triage address (or vice versa) (I2).
                 let exc_off = u32_at(b, t_off + L::T_EXCEPTION_OFFSET).unwrap_or(0) as usize;
                 if exc_off != 0 {
-                    if let Some(addr) = exc_off
+                    let t_addr = exc_off
                         .checked_add(L::EXC_ADDRESS)
                         .and_then(|o| u64_at(b, o))
-                        .filter(|&v| v != 0)
-                    {
-                        dump.header.exception_address = Hex64(addr);
-                    }
-                    if dump.header.exception_code == 0 {
-                        if let Some(code) = exc_off
-                            .checked_add(L::EXC_CODE)
-                            .and_then(|o| u32_at(b, o))
-                            .filter(|&v| v != 0)
-                        {
-                            dump.header.exception_code = code;
+                        .unwrap_or(0);
+                    let t_code = exc_off
+                        .checked_add(L::EXC_CODE)
+                        .and_then(|o| u32_at(b, o))
+                        .unwrap_or(0);
+                    if dump.header.exception_address.0 == 0 && dump.header.exception_code == 0 {
+                        if t_addr != 0 || t_code != 0 {
+                            dump.header.exception_address = Hex64(t_addr);
+                            dump.header.exception_code = t_code;
+                            t.layout_notes.push(
+                                "exception record sourced from triage ExceptionOffset".into(),
+                            );
                         }
+                    } else if (t_addr != 0 && t_addr != dump.header.exception_address.0)
+                        || (t_code != 0 && t_code != dump.header.exception_code)
+                    {
+                        warnings.push(format!(
+                            "header exception record (code=0x{:x}, addr=0x{:x}) differs from triage exception record (code=0x{:x}, addr=0x{:x}); kept header record without mixing",
+                            dump.header.exception_code,
+                            dump.header.exception_address.0,
+                            t_code,
+                            t_addr
+                        ));
                     }
                 }
             }
@@ -651,13 +711,24 @@ pub fn analyze_dump_bytes_with_size(
 ) -> Result<DumpAnalysis, DumpError> {
     let mut dump = parse_kernel_dump(bytes)?;
     if truncated_by_reader {
+        let read_mib = bytes.len() as f64 / (1024.0 * 1024.0);
+        let total_mib = actual_file_size as f64 / (1024.0 * 1024.0);
         dump.warnings.push(format!(
-            "only the first {} MiB of {} MiB were read for offline header inspection",
-            bytes.len() / (1024 * 1024),
-            actual_file_size / (1024 * 1024)
+            "only the first {} bytes ({read_mib:.2} MiB) of {} bytes ({total_mib:.2} MiB) were read for offline header inspection",
+            bytes.len(),
+            actual_file_size
         ));
     }
-    let candidates = culprit::rank(&dump, recently_changed);
+    let triage_invalid = dump
+        .triage
+        .as_ref()
+        .map(|t| t.valid_signature.is_none())
+        .unwrap_or(false);
+    let candidates = if dump.header.machine != "x64" || triage_invalid {
+        Vec::new()
+    } else {
+        culprit::rank(&dump, recently_changed)
+    };
     let mut notes = vec![Text::new(
         "Offline quick-check: the bug check code, parameters, build and timestamp are read verbatim from the file. \
          Module attribution below is an address-range lookup and raw stack scan, NOT a symbol-resolved call stack. \

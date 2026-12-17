@@ -8,15 +8,15 @@ use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use chrono::Utc;
+use chrono::{Duration, Utc};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use diag_core::dump::DumpAnalysis;
-use diag_core::fix::{FixAction, FixContext};
-use diag_core::pipeline::{analyze, analyze_dump_inputs_with_events, AnalysisInput, DumpFileInput};
-use diag_core::power::{powercfg as pc, sleepstudy, WakeInputs};
+use diag_core::fix::{CrashDumpState, FixAction, FixContext};
+use diag_core::pipeline::{analyze, deduplicate_events, AnalysisInput};
+use diag_core::power::{powercfg as pc, sleepstudy, SourceStatus, WakeInputs};
+use diag_core::redact::Category;
 use diag_core::report;
 use diag_core::rules::RuleSet;
-use diag_core::text::decode_text;
 use diag_core::timeline::TimelineConfig;
 use diag_core::{DiagnosticBundle, Lang, SkippedItem, Text, WinEvent};
 use diag_win::WinError;
@@ -56,8 +56,8 @@ enum Cmd {
 
 #[derive(Args, Clone, Default)]
 struct SourceArgs {
-    /// Days to look back
-    #[arg(long, default_value_t = 7)]
+    /// Days to look back (1..=3650)
+    #[arg(long, default_value_t = 7, value_parser = clap::value_parser!(u32).range(1..=3650))]
     days: u32,
     /// Offline .evtx file(s) (e.g. exported System.evtx / Application.evtx)
     #[arg(long = "evtx")]
@@ -261,10 +261,21 @@ fn elevate_hint() -> Text {
     )
 }
 
+fn read_text_with_warn(p: &Path, warnings: &mut Vec<String>) -> Result<String, String> {
+    let bytes = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    let (text, lossy) = diag_win::decode_text_file(&bytes);
+    if lossy {
+        warnings.push(format!(
+            "{}: input contained invalid encoding bytes (replacement characters introduced); verify file encoding (UTF-8 / UTF-16 / OEM)",
+            p.display()
+        ));
+    }
+    Ok(text)
+}
+
 fn read_text(p: &Path) -> Result<String, String> {
-    std::fs::read(p)
-        .map(|b| decode_text(&b))
-        .map_err(|e| format!("{}: {e}", p.display()))
+    let mut w = Vec::new();
+    read_text_with_warn(p, &mut w)
 }
 
 fn parse_now(s: &Option<String>) -> Result<chrono::DateTime<Utc>, String> {
@@ -276,16 +287,23 @@ fn parse_now(s: &Option<String>) -> Result<chrono::DateTime<Utc>, String> {
     }
 }
 
-/// Load events from offline files, or live on Windows.
+/// Load events from offline files, or live on Windows. Applies EVTX lower bound
+/// (`since - 72h` for driver-change lookback) and deduplicates overlapping sources (I6, I14).
 fn load_events(
     src: &SourceArgs,
+    now: chrono::DateTime<Utc>,
     live: bool,
     skipped_items: &mut Vec<SkippedItem>,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<WinEvent>, String> {
     let mut events = Vec::new();
+    let days = i64::from(src.days.clamp(1, 3650));
+    let evtx_since = now
+        .checked_sub_signed(Duration::days(days) + Duration::hours(72))
+        .unwrap_or(chrono::DateTime::<Utc>::MIN_UTC);
+
     for p in &src.events_xml {
-        let text = read_text(p)?;
+        let text = read_text_with_warn(p, warnings)?;
         let mut bad = 0;
         for r in diag_core::events::parse_events_xml_multi(&text) {
             match r {
@@ -298,7 +316,7 @@ fn load_events(
         }
     }
     for p in &src.evtx {
-        let (mut v, stats) = diag_core::events::evtx_file::read_evtx_file(p, None)?;
+        let (mut v, stats) = diag_core::events::evtx_file::read_evtx_file(p, Some(evtx_since))?;
         if stats.record_errors > 0 {
             warnings.push(format!(
                 "{}: {} unreadable record(s)",
@@ -324,7 +342,7 @@ fn load_events(
             )),
         }
     }
-    Ok(events)
+    Ok(deduplicate_events(events))
 }
 
 fn dump_files_from(dir: &Path, max: usize, skipped_items: &mut Vec<SkippedItem>) -> Vec<PathBuf> {
@@ -356,35 +374,55 @@ fn dump_files_from(dir: &Path, max: usize, skipped_items: &mut Vec<SkippedItem>)
     }
 }
 
+/// Stream-analyze dump files one at a time so at most one file buffer (<= 32 MiB)
+/// is held in memory at once instead of buffering all dumps simultaneously (I14).
 fn load_dumps(
     files: &[PathBuf],
     events: &[WinEvent],
     skipped_items: &mut Vec<SkippedItem>,
     warnings: &mut Vec<String>,
 ) -> Vec<DumpAnalysis> {
-    let mut raw = Vec::new();
+    let incidents = diag_core::timeline::incidents_from_events(events);
+    let mut ok = Vec::new();
     for p in files {
+        let path_str = p.display().to_string();
         match diag_win::read_dump_meta(p) {
-            Ok(d) => raw.push(DumpFileInput {
-                path: p.display().to_string(),
-                bytes: d.bytes,
-                file_size: d.file_size,
-                truncated: d.truncated,
-            }),
+            Ok(d) => {
+                let crash_time = diag_core::dump::parse_header(&d.bytes)
+                    .ok()
+                    .and_then(|h| h.crash_time);
+                let changed = crash_time
+                    .map(|t| {
+                        diag_core::timeline::changed_driver_names_before(
+                            &incidents,
+                            t,
+                            Duration::hours(72),
+                        )
+                    })
+                    .unwrap_or_default();
+                match diag_core::dump::analyze_dump_bytes_with_size(
+                    &path_str,
+                    &d.bytes,
+                    d.file_size,
+                    d.truncated,
+                    &changed,
+                ) {
+                    Ok(a) => ok.push(a),
+                    Err(e) => warnings.push(format!("{path_str}: {e}")),
+                }
+                // `d.bytes` drops immediately here before the next dump is read.
+            }
             Err(WinError::AccessDenied(m)) => {
                 skipped_items.push(skipped("Minidump", Text::new(m.clone(), m), elevate_hint()))
             }
-            Err(e) => warnings.push(format!("{}: {e}", p.display())),
+            Err(e) => warnings.push(format!("{path_str}: {e}")),
         }
-    }
-    let (ok, errors) = analyze_dump_inputs_with_events(&raw, events);
-    for (f, e) in errors {
-        warnings.push(format!("{f}: {e}"));
     }
     ok
 }
 
-/// Build WakeInputs from saved files and/or live collection.
+/// Build WakeInputs from saved files and/or live collection, recording explicit
+/// collection status for every source and skipped items for JSON visibility (S12).
 fn load_wake(
     files: &WakeFiles,
     live: bool,
@@ -393,23 +431,56 @@ fn load_wake(
     warnings: &mut Vec<String>,
 ) -> Result<Option<WakeInputs>, String> {
     let mut w = WakeInputs::default();
+    let mut wake_skipped: Vec<SkippedItem> = Vec::new();
     if let Some(p) = &files.powercfg_a {
-        w.capabilities = Some(pc::parse_available_sleep_states(&read_text(p)?));
+        w.capabilities = Some(pc::parse_available_sleep_states(&read_text_with_warn(
+            p, warnings,
+        )?));
     }
     if let Some(p) = &files.sleepstudy {
-        w.sleepstudy = Some(sleepstudy::parse_sleepstudy(&read_text(p)?));
+        let rep = sleepstudy::parse_sleepstudy(&read_text_with_warn(p, warnings)?);
+        w.sleepstudy_status = Some(if rep.sessions.is_empty() {
+            SourceStatus::Empty
+        } else {
+            SourceStatus::Collected
+        });
+        w.sleepstudy = Some(rep);
     }
     if let Some(p) = &files.requests {
-        w.requests = Some(pc::parse_requests(&read_text(p)?));
+        let reqs = pc::parse_requests(&read_text_with_warn(p, warnings)?);
+        w.requests_status = Some(if reqs.is_empty() {
+            SourceStatus::Empty
+        } else {
+            SourceStatus::Collected
+        });
+        w.requests = Some(reqs);
     }
     if let Some(p) = &files.waketimers {
-        w.waketimers = Some(pc::parse_waketimers(&read_text(p)?));
+        let tms = pc::parse_waketimers(&read_text_with_warn(p, warnings)?);
+        w.wake_timers_status = Some(if tms.is_empty() {
+            SourceStatus::Empty
+        } else {
+            SourceStatus::Collected
+        });
+        w.waketimers = Some(tms);
     }
     if let Some(p) = &files.wake_armed {
-        w.wake_armed = Some(pc::parse_wake_armed(&read_text(p)?));
+        let armed = pc::parse_wake_armed(&read_text_with_warn(p, warnings)?);
+        w.wake_armed_status = Some(if armed.is_empty() {
+            SourceStatus::Empty
+        } else {
+            SourceStatus::Collected
+        });
+        w.wake_armed = Some(armed);
     }
     if let Some(p) = &files.lastwake {
-        w.lastwake = Some(pc::parse_lastwake(&read_text(p)?));
+        let lw = pc::parse_lastwake(&read_text_with_warn(p, warnings)?);
+        w.lastwake_status = Some(if lw.is_unhelpful() {
+            SourceStatus::Empty
+        } else {
+            SourceStatus::Collected
+        });
+        w.lastwake = Some(lw);
     }
     if live {
         let admin = diag_win::is_elevated();
@@ -420,72 +491,112 @@ fn load_wake(
                     .map(|t| pc::parse_available_sleep_states(&t))
             });
         }
-        let mut try_pc = |args: &[&str], needs_admin: bool| -> Option<String> {
+        let mut try_pc = |args: &[&str], needs_admin: bool| -> (Option<String>, SourceStatus) {
             if needs_admin && !admin {
-                skipped_items.push(skipped(
+                let sk = skipped(
                     &format!("powercfg {}", args.join(" ")),
                     Text::new("needs administrator rights", "需要管理员权限"),
                     elevate_hint(),
-                ));
-                return None;
+                );
+                wake_skipped.push(sk.clone());
+                skipped_items.push(sk);
+                return (None, SourceStatus::NotCollected);
             }
             match diag_win::powercfg(args) {
-                Ok(t) => Some(t),
+                Ok(t) => (Some(t), SourceStatus::Collected),
                 Err(WinError::AccessDenied(_)) => {
-                    skipped_items.push(skipped(
+                    let sk = skipped(
                         &format!("powercfg {}", args.join(" ")),
                         Text::new("needs administrator rights", "需要管理员权限"),
                         elevate_hint(),
-                    ));
-                    None
+                    );
+                    wake_skipped.push(sk.clone());
+                    skipped_items.push(sk);
+                    (None, SourceStatus::NotCollected)
                 }
                 Err(e) => {
                     warnings.push(e.to_string());
-                    None
+                    (None, SourceStatus::Failed)
                 }
             }
         };
         if w.requests.is_none() {
-            w.requests = try_pc(&["/requests"], true).map(|t| pc::parse_requests(&t));
+            let (raw, st) = try_pc(&["/requests"], true);
+            w.requests = raw.map(|t| pc::parse_requests(&t));
+            w.requests_status = Some(match (&w.requests, st) {
+                (Some(v), _) if v.is_empty() => SourceStatus::Empty,
+                (Some(_), _) => SourceStatus::Collected,
+                (None, s) => s,
+            });
         }
         if w.waketimers.is_none() {
-            w.waketimers = try_pc(&["/waketimers"], true).map(|t| pc::parse_waketimers(&t));
+            let (raw, st) = try_pc(&["/waketimers"], true);
+            w.waketimers = raw.map(|t| pc::parse_waketimers(&t));
+            w.wake_timers_status = Some(match (&w.waketimers, st) {
+                (Some(v), _) if v.is_empty() => SourceStatus::Empty,
+                (Some(_), _) => SourceStatus::Collected,
+                (None, s) => s,
+            });
         }
         if w.wake_armed.is_none() {
-            w.wake_armed =
-                try_pc(&["/devicequery", "wake_armed"], false).map(|t| pc::parse_wake_armed(&t));
+            let (raw, st) = try_pc(&["/devicequery", "wake_armed"], false);
+            w.wake_armed = raw.map(|t| pc::parse_wake_armed(&t));
+            w.wake_armed_status = Some(match (&w.wake_armed, st) {
+                (Some(v), _) if v.is_empty() => SourceStatus::Empty,
+                (Some(_), _) => SourceStatus::Collected,
+                (None, s) => s,
+            });
         }
         if w.lastwake.is_none() {
-            w.lastwake = try_pc(&["/lastwake"], false).map(|t| pc::parse_lastwake(&t));
+            let (raw, st) = try_pc(&["/lastwake"], false);
+            w.lastwake = raw.map(|t| pc::parse_lastwake(&t));
+            w.lastwake_status = Some(match (&w.lastwake, st) {
+                (Some(lw), _) if lw.is_unhelpful() => SourceStatus::Empty,
+                (Some(_), _) => SourceStatus::Collected,
+                (None, s) => s,
+            });
         }
         if w.sleepstudy.is_none() {
             if admin {
-                let out = std::env::temp_dir()
-                    .join(format!("wincause-sleepstudy-{}.xml", std::process::id()));
-                match diag_win::generate_sleepstudy(&out, days) {
+                let tmp_root = std::env::temp_dir();
+                match diag_win::generate_sleepstudy(&tmp_root, days) {
                     Ok(report_text) => {
-                        w.sleepstudy = Some(sleepstudy::parse_sleepstudy(&report_text))
+                        let rep = sleepstudy::parse_sleepstudy(&report_text);
+                        w.sleepstudy_status = Some(if rep.sessions.is_empty() {
+                            SourceStatus::Empty
+                        } else {
+                            SourceStatus::Collected
+                        });
+                        w.sleepstudy = Some(rep);
                     }
-                    Err(e) => warnings.push(format!("SleepStudy: {e}")),
+                    Err(e) => {
+                        warnings.push(format!("SleepStudy: {e}"));
+                        w.sleepstudy_status = Some(SourceStatus::Failed);
+                    }
                 }
             } else {
-                skipped_items.push(skipped(
+                let sk = skipped(
                     "powercfg /sleepstudy",
                     Text::new(
                         "needs administrator rights; on Modern Standby laptops this is the main source for standby drain and wake culprits",
                         "需要管理员权限；在现代待机笔记本上，它是判断待机耗电和唤醒元凶的主要来源",
                     ),
                     elevate_hint(),
-                ));
+                );
+                wake_skipped.push(sk.clone());
+                skipped_items.push(sk);
+                w.sleepstudy_status = Some(SourceStatus::NotCollected);
             }
         }
     }
+    w.skipped = wake_skipped;
     let any = w.capabilities.is_some()
         || w.sleepstudy.is_some()
         || w.requests.is_some()
         || w.waketimers.is_some()
         || w.wake_armed.is_some()
-        || w.lastwake.is_some();
+        || w.lastwake.is_some()
+        || !w.skipped.is_empty();
     Ok(any.then_some(w))
 }
 
@@ -502,7 +613,7 @@ fn collect(
     let mut skipped_items = Vec::new();
     let mut warnings = Vec::new();
     let now = parse_now(&src.now)?;
-    let events = load_events(src, live, &mut skipped_items, &mut warnings)?;
+    let events = load_events(src, now, live, &mut skipped_items, &mut warnings)?;
 
     let mut dump_files: Vec<PathBuf> = src.dump.clone();
     if let Some(d) = &src.dump_dir {
@@ -519,13 +630,22 @@ fn collect(
     let dumps = load_dumps(&dump_files, &events, &mut skipped_items, &mut warnings);
     let wake_inputs = load_wake(wake, live, src.days, &mut skipped_items, &mut warnings)?;
     if with_fix_context && live {
+        let dump_state = diag_win::crash_dump_state();
+        let legacy_val = match &dump_state {
+            CrashDumpState::Present { value } => Some(*value),
+            _ => None,
+        };
         fix_context = Some(FixContext {
-            crash_dump_enabled: diag_win::crash_dump_setting(),
+            crash_dump_enabled: legacy_val,
+            crash_dump_state: Some(dump_state),
             minidump_count: system
                 .as_ref()
                 .and_then(|s: &diag_core::SystemSummary| s.minidump_count),
-            backup_dir: diag_win::state_dir().join("backup").display().to_string(),
-            stamp: now.format("%Y%m%d-%H%M%S").to_string(),
+            backup_dir: diag_win::admin_state_dir()
+                .join("backup")
+                .display()
+                .to_string(),
+            stamp: now.format("%Y%m%d-%H%M%S%3f").to_string(),
             ..Default::default()
         });
     }
@@ -536,8 +656,9 @@ fn collect(
             wake: wake_inputs,
             system,
             skipped: skipped_items,
+            warnings: warnings.clone(),
             now: Some(now),
-            window_days: src.days as i64,
+            window_days: i64::from(src.days),
             fix_context,
         },
         warnings,
@@ -601,9 +722,20 @@ fn cmd_bsod(ctx: &Ctx, a: &BsodArgs) -> Result<(), String> {
         days: 30,
         ..Default::default()
     };
-    let live_events =
-        diag_win::is_supported() && !a.no_live && a.evtx.is_empty() && a.events_xml.is_empty();
-    let events = load_events(&src, live_events, &mut skipped_items, &mut warnings)?;
+    // Do not mix local live Windows driver changes into explicit external dump files (I6).
+    let explicit_dumps = !a.files.is_empty() || a.dir.is_some();
+    let live_events = diag_win::is_supported()
+        && !a.no_live
+        && !explicit_dumps
+        && a.evtx.is_empty()
+        && a.events_xml.is_empty();
+    let events = load_events(
+        &src,
+        Utc::now(),
+        live_events,
+        &mut skipped_items,
+        &mut warnings,
+    )?;
     let mut files = a.files.clone();
     if let Some(d) = &a.dir {
         files.extend(dump_files_from(d, a.max, &mut skipped_items));
@@ -649,6 +781,7 @@ fn cmd_bsod(ctx: &Ctx, a: &BsodArgs) -> Result<(), String> {
             debugger: a.debugger.clone(),
             timeout_secs: 600,
         };
+        let effective = opts.effective_symbol_path().map_err(|e| e.to_string())?;
         if opts.allow_network {
             eprintln!(
                 "{} {}",
@@ -657,15 +790,15 @@ fn cmd_bsod(ctx: &Ctx, a: &BsodArgs) -> Result<(), String> {
                     "Symbol mode: downloading symbols from the Microsoft symbol server via",
                     "符号模式：将通过以下符号路径从微软符号服务器下载符号："
                 ),
-                opts.effective_symbol_path()
+                effective
             );
         }
         for d in &mut dumps {
             match diag_win::symbol_analysis(Path::new(&d.file), &opts) {
                 Ok(s) => {
-                    if s.confidence == diag_core::Confidence::Low {
+                    if !s.is_verified() || !s.matches_dump_code(d.dump.header.bugcheck_code) {
                         warnings.push(format!(
-                            "{}: debugger ran but returned no MODULE_NAME or FAILURE_BUCKET_ID; keeping offline evidence tier",
+                            "{}: debugger ran but did not produce a verified matching module attribution; keeping offline evidence tier",
                             d.file
                         ));
                     } else {
@@ -718,20 +851,27 @@ fn cmd_wake(ctx: &Ctx, a: &WakeArgs) -> Result<(), String> {
         );
     } else {
         print!("{}", report::render_wake_terminal(&b, ctx.lang));
-        for k in &b.skipped {
-            println!(
-                "- {}: {} {}",
-                k.item,
-                k.reason.get(ctx.lang),
-                k.how_to.get(ctx.lang)
-            );
+        let wake_has_skipped = b
+            .wake
+            .as_ref()
+            .map(|w| !w.skipped.is_empty())
+            .unwrap_or(false);
+        if !wake_has_skipped {
+            for k in &b.skipped {
+                println!(
+                    "- {}: {} {}",
+                    k.item,
+                    k.reason.get(ctx.lang),
+                    k.how_to.get(ctx.lang)
+                );
+            }
         }
     }
     Ok(())
 }
 
 fn confirm_line(prompt: &str) -> Option<String> {
-    if !std::io::stdin().is_terminal() {
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return None;
     }
     print!("{prompt}");
@@ -739,6 +879,87 @@ fn confirm_line(prompt: &str) -> Option<String> {
     let mut line = String::new();
     std::io::stdin().lock().read_line(&mut line).ok()?;
     Some(line.trim().to_string())
+}
+
+fn sanitize_preview_value(cat: Category, original: &str) -> String {
+    if cat == Category::Secret {
+        return format!("<secret masked, {} chars>", original.chars().count());
+    }
+    original
+        .chars()
+        .map(|c| {
+            if c.is_control() {
+                format!("\\x{:02x}", c as u32)
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
+/// Write all target files atomically using sibling temp files + fsync + rename so
+/// `Format::Both` never updates one file while failing on the other (I16).
+fn write_files_atomic(targets: &[(PathBuf, &str)], refuse_overwrite: bool) -> Result<(), String> {
+    for (p, _) in targets {
+        if p.is_dir() {
+            return Err(format!("{}: target path is a directory", p.display()));
+        }
+        if refuse_overwrite && p.exists() {
+            return Err(format!(
+                "{}: target file already exists; pass --out with a new path",
+                p.display()
+            ));
+        }
+    }
+    let stamp = format!(
+        "p{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    );
+    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (idx, (dest, content)) in targets.iter().enumerate() {
+        if let Some(parent) = dest.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("{}: {e}", parent.display()))?;
+            }
+        }
+        let mut tmp_os = dest.as_os_str().to_os_string();
+        tmp_os.push(format!(".wincause-tmp-{stamp}-{idx}"));
+        let tmp = PathBuf::from(tmp_os);
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            f.write_all(content.as_bytes())?;
+            f.flush()?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            for (old_tmp, _) in &staged {
+                let _ = std::fs::remove_file(old_tmp);
+            }
+            return Err(format!("{}: {e}", dest.display()));
+        }
+        staged.push((tmp, dest.clone()));
+    }
+    let mut committed: Vec<PathBuf> = Vec::new();
+    for (tmp, dest) in &staged {
+        if let Err(e) = std::fs::rename(tmp, dest) {
+            for (rem_tmp, _) in &staged {
+                let _ = std::fs::remove_file(rem_tmp);
+            }
+            for done in &committed {
+                let _ = std::fs::remove_file(done);
+            }
+            return Err(format!("{}: {e}", dest.display()));
+        }
+        committed.push(dest.clone());
+    }
+    Ok(())
 }
 
 fn append_ext(base: &Path, ext: &str) -> PathBuf {
@@ -754,16 +975,28 @@ fn append_ext(base: &Path, ext: &str) -> PathBuf {
 }
 
 fn cmd_export(ctx: &Ctx, a: &ExportArgs) -> Result<(), String> {
+    // Enforce interactive terminal BEFORE printing any preview originals so redirected
+    // stdout can never capture unredacted preview rows (S5).
+    if a.preview && (!std::io::stdin().is_terminal() || !std::io::stdout().is_terminal()) {
+        return Err(tr(
+            ctx.lang,
+            "--preview requires an interactive terminal on both stdin and stdout so originals cannot be redirected to a file",
+            "--preview 必须在交互式终端（stdin 与 stdout 均为终端）中运行，避免原始值被重定向保存",
+        )
+        .into());
+    }
     let (input, warnings) = collect(&a.src, &a.wake, true)?;
     print_warnings(&warnings);
     let b: DiagnosticBundle = analyze(input, &ctx.rules, &TimelineConfig::default());
     let exp = report::build_export(&b, diag_win::redaction_context(), ctx.lang)
         .map_err(|e| e.to_string())?;
     let audit = exp.bundle.redaction.clone().unwrap();
+    let is_default_out = a.out.is_none();
     let base = a.out.clone().unwrap_or_else(|| {
         PathBuf::from(format!(
-            "wincause-report-{}",
-            Utc::now().format("%Y%m%d-%H%M%S")
+            "wincause-report-{}-p{}",
+            Utc::now().format("%Y%m%d-%H%M%S%3f"),
+            std::process::id()
         ))
     });
 
@@ -772,8 +1005,8 @@ fn cmd_export(ctx: &Ctx, a: &ExportArgs) -> Result<(), String> {
             "== {} ==",
             tr(
                 ctx.lang,
-                "Redaction preview (originals shown only here, never saved)",
-                "脱敏预览（原始值只在此处显示，不会保存）"
+                "Redaction preview (originals shown only in terminal; secrets masked, never saved)",
+                "脱敏预览（原始值仅在终端显示；密钥已遮罩，不会保存）"
             )
         );
         println!(
@@ -786,11 +1019,19 @@ fn cmd_export(ctx: &Ctx, a: &ExportArgs) -> Result<(), String> {
                 r.category.name(),
                 r.placeholder,
                 r.occurrences,
-                r.original
+                sanitize_preview_value(r.category, &r.original)
             );
         }
         println!();
-        println!("{}", exp.markdown);
+        // Preview the actual selected output format(s) instead of always previewing Markdown only (S5).
+        if matches!(a.format, Format::Md | Format::Both) {
+            println!("== Markdown ==");
+            println!("{}", exp.markdown);
+        }
+        if matches!(a.format, Format::Json | Format::Both) {
+            println!("== JSON ==");
+            println!("{}", exp.json);
+        }
     }
     println!(
         "{}: {} · {}: {}",
@@ -800,13 +1041,10 @@ fn cmd_export(ctx: &Ctx, a: &ExportArgs) -> Result<(), String> {
         if audit.residual_check_passed {
             tr(ctx.lang, "passed", "通过")
         } else {
-            tr(
-                ctx.lang,
-                "FAILED – review before sharing",
-                "未通过——分享前请人工检查",
-            )
+            tr(ctx.lang, "FAILED – export blocked", "未通过——已阻断导出")
         }
     );
+    // Hard fail-closed: NEVER write shareable files when residual self-check fails (S5).
     if !audit.residual_check_passed {
         let cats = audit.residual_categories.join(", ");
         eprintln!(
@@ -817,58 +1055,38 @@ fn cmd_export(ctx: &Ctx, a: &ExportArgs) -> Result<(), String> {
                 "残留自检命中的类别"
             )
         );
-        if !a.preview {
-            return Err(tr(
-                ctx.lang,
-                "refusing to write export files because the residual self-check failed; re-run with `--preview` to inspect",
-                "残留自检未通过，已拒绝写入导出文件；请加 `--preview` 检查后再决定",
-            )
-            .into());
-        }
+        return Err(tr(
+            ctx.lang,
+            "refusing to write shareable export files because the residual self-check failed",
+            "残留自检未通过，已拒绝写入可分享导出文件",
+        )
+        .into());
     }
     if a.preview {
-        let prompt = if audit.residual_check_passed {
-            tr(ctx.lang, "Save these files? [y/N] ", "保存这些文件？[y/N] ")
-        } else {
-            tr(
-                ctx.lang,
-                "Residual self-check FAILED. Type `save-anyway` to write anyway: ",
-                "残留自检未通过。如确需强制保存，请输入 `save-anyway`：",
-            )
-        };
-        let accepted = match confirm_line(prompt) {
-            Some(ans) if audit.residual_check_passed => {
+        let accepted = match confirm_line(tr(
+            ctx.lang,
+            "Save these files? [y/N] ",
+            "保存这些文件？[y/N] ",
+        )) {
+            Some(ans) => {
                 ans.eq_ignore_ascii_case("y") || ans.eq_ignore_ascii_case("yes") || ans == "是"
             }
-            Some(ans) => ans == "save-anyway",
             None => false,
         };
         if !accepted {
             println!("{}", tr(ctx.lang, "Not saved.", "未保存。"));
-            return if audit.residual_check_passed {
-                Ok(())
-            } else {
-                Err(tr(
-                    ctx.lang,
-                    "export aborted because residual self-check failed",
-                    "因残留自检未通过已中止导出",
-                )
-                .into())
-            };
+            return Ok(());
         }
     }
-    let mut written = Vec::new();
+    let mut targets: Vec<(PathBuf, &str)> = Vec::new();
     if matches!(a.format, Format::Md | Format::Both) {
-        let p = append_ext(&base, "md");
-        std::fs::write(&p, &exp.markdown).map_err(|e| format!("{}: {e}", p.display()))?;
-        written.push(p);
+        targets.push((append_ext(&base, "md"), &exp.markdown));
     }
     if matches!(a.format, Format::Json | Format::Both) {
-        let p = append_ext(&base, "json");
-        std::fs::write(&p, &exp.json).map_err(|e| format!("{}: {e}", p.display()))?;
-        written.push(p);
+        targets.push((append_ext(&base, "json"), &exp.json));
     }
-    for p in written {
+    write_files_atomic(&targets, is_default_out)?;
+    for (p, _) in targets {
         println!("{} {}", tr(ctx.lang, "Wrote", "已写入"), p.display());
     }
     Ok(())
@@ -881,6 +1099,13 @@ fn print_plan(f: &FixAction, lang: Lang) {
         println!(
             "    {}",
             tr(lang, "requires administrator", "需要管理员权限")
+        );
+    }
+    if let Some(op) = &f.operation {
+        let (before, after) = op.state_diff_summary();
+        println!(
+            "    {} {before} -> {after}",
+            tr(lang, "change:", "状态变更：")
         );
     }
     for c in &f.backup {
@@ -897,15 +1122,17 @@ fn print_plan(f: &FixAction, lang: Lang) {
 
 fn cmd_fix(ctx: &Ctx, a: &FixArgs) -> Result<(), String> {
     let lang = ctx.lang;
-    let journal_path = diag_win::journal::journal_path(&diag_win::state_dir());
+    let admin_dir = diag_win::admin_state_dir();
+    let journal_path = diag_win::journal::journal_path(&admin_dir);
     if a.journal {
         for e in diag_win::journal::current(&journal_path).map_err(|e| e.to_string())? {
+            let st = format!("{:?}", e.status).to_ascii_lowercase();
             println!(
-                "{}  {}  {}{}",
+                "{}  {}  [{}]  {}",
                 e.id,
                 e.time.format("%Y-%m-%d %H:%M"),
+                st,
                 e.title,
-                if e.undone { "  (undone)" } else { "" }
             );
         }
         return Ok(());
@@ -918,13 +1145,15 @@ fn cmd_fix(ctx: &Ctx, a: &FixArgs) -> Result<(), String> {
                 tr(lang, "no journal entry", "未找到修复日志记录")
             )
         })?;
-        if e.undone {
+        if e.undone || e.status == diag_win::journal::JournalStatus::Undone {
             return Err(format!(
                 "{id} {}",
                 tr(lang, "was already undone", "已经撤销过")
             ));
         }
-        if e.requires_admin && !diag_win::is_elevated() {
+        // Derive trusted undo commands and admin requirement strictly from the typed FixOperation (S6).
+        let (undo_cmds, requires_admin) = diag_win::journal::trusted_undo_plan(e)?;
+        if requires_admin && !diag_win::is_elevated() {
             return Err(format!(
                 "{} {}",
                 tr(
@@ -935,11 +1164,22 @@ fn cmd_fix(ctx: &Ctx, a: &FixArgs) -> Result<(), String> {
                 elevate_hint().get(lang)
             ));
         }
+        if let Some(op) = &e.operation {
+            let (before, after) = op.state_diff_summary();
+            println!(
+                "{} {after} -> {before}",
+                tr(lang, "Reverting state:", "回滚状态：")
+            );
+        }
         println!(
             "{}",
-            tr(lang, "These commands will run:", "将执行以下命令：")
+            tr(
+                lang,
+                "These trusted undo commands will run:",
+                "将执行以下受信任的撤销命令："
+            )
         );
-        for c in &e.undo {
+        for c in &undo_cmds {
             println!("    {}", c.display());
         }
         match confirm_line(tr(lang, "Type `undo` to confirm: ", "输入 `undo` 确认：")) {
@@ -957,9 +1197,8 @@ fn cmd_fix(ctx: &Ctx, a: &FixArgs) -> Result<(), String> {
                 return Ok(());
             }
         }
-        let res =
-            diag_win::execute_commands(&e.undo, e.requires_admin).map_err(|e| e.to_string())?;
-        for r in &res {
+        let outcome = diag_win::undo_fix_entry(id).map_err(|e| e.to_string())?;
+        for r in &outcome.results {
             println!(
                 "{} {} {}",
                 if r.success { "OK " } else { "ERR" },
@@ -967,8 +1206,17 @@ fn cmd_fix(ctx: &Ctx, a: &FixArgs) -> Result<(), String> {
                 r.output
             );
         }
-        if res.iter().all(|r| r.success) {
-            diag_win::journal::mark_undone(&journal_path, e).map_err(|e| e.to_string())?;
+        if let Some(je) = &outcome.journal_error {
+            return Err(format!(
+                "{}: {je}",
+                tr(
+                    lang,
+                    "undo ran but updating journal failed; inspect state",
+                    "撤销已执行但更新日志失败，请核对当前状态"
+                )
+            ));
+        }
+        if outcome.success {
             return Ok(());
         }
         return Err(tr(
@@ -981,32 +1229,42 @@ fn cmd_fix(ctx: &Ctx, a: &FixArgs) -> Result<(), String> {
 
     // Build the fix context.
     let mut fc = FixContext {
-        backup_dir: diag_win::state_dir().join("backup").display().to_string(),
-        stamp: Utc::now().format("%Y%m%d-%H%M%S").to_string(),
+        backup_dir: admin_dir.join("backup").display().to_string(),
+        stamp: Utc::now().format("%Y%m%d-%H%M%S%3f").to_string(),
         crash_dump_enabled: a.crash_dump_enabled,
+        crash_dump_state: a
+            .crash_dump_enabled
+            .map(|value| CrashDumpState::Present { value }),
         ..Default::default()
     };
     if let Some(p) = &a.wake_armed {
-        fc.wake_armed = pc::parse_wake_armed(&read_text(p)?);
+        let mut w = Vec::new();
+        fc.wake_armed = pc::parse_wake_armed(&read_text_with_warn(p, &mut w)?);
+        print_warnings(&w);
     }
     let offline = a.wake_armed.is_some() || a.crash_dump_enabled.is_some();
     if !offline {
         if !diag_win::is_supported() {
             return Err("`fix` needs Windows. To preview plans offline pass --wake-armed FILE and/or --crash-dump-enabled N.".into());
         }
-        fc.crash_dump_enabled = diag_win::crash_dump_setting();
+        let dump_state = diag_win::crash_dump_state();
+        fc.crash_dump_enabled = match &dump_state {
+            CrashDumpState::Present { value } => Some(*value),
+            _ => None,
+        };
+        fc.crash_dump_state = Some(dump_state);
         if let Ok(dir) = diag_win::minidump_dir() {
             fc.minidump_count = diag_win::list_dumps(&dir).ok().map(|v| v.len());
         }
         fc.wake_armed = diag_win::powercfg(&["/devicequery", "wake_armed"])
             .map(|t| pc::parse_wake_armed(&t))
             .unwrap_or_default();
-        // A bug check in the last 7 days makes the minidump fix relevant even if dumps are on.
+        // Only non-live bug checks count as rebooting BSODs for enabling minidumps (I1).
         if let Ok((events, _)) = diag_win::query_events(7) {
             fc.bugcheck_seen = diag_core::timeline::incidents_from_events(&events)
                 .iter()
                 .any(|i| match &i.kind {
-                    diag_core::IncidentKind::BugCheck { .. } => true,
+                    diag_core::IncidentKind::BugCheck { live_dump, .. } => !*live_dump,
                     diag_core::IncidentKind::KernelPower41 { bugcheck_code, .. } => {
                         *bugcheck_code != 0
                     }
@@ -1111,18 +1369,25 @@ fn cmd_fix(ctx: &Ctx, a: &FixArgs) -> Result<(), String> {
             "{} wincause fix --undo {j}",
             tr(lang, "To revert:", "如需撤销：")
         );
-    } else if let Some(je) = &out.journal_error {
+    }
+    if let Some(je) = &out.journal_error {
         eprintln!(
             "warning: {}: {je}",
             tr(
                 lang,
-                "could not write fix journal; save these manual undo command(s)",
-                "无法写入修复日志，请手动保存以下撤销命令"
+                "journal finalization failed; save these manual undo command(s)",
+                "修复日志最终状态写入失败，请保存以下手动撤销命令"
             )
         );
         for c in &f.undo {
             eprintln!("    {}", c.display());
         }
+        return Err(tr(
+            lang,
+            "fix ran but journal status could not be finalized; see recovery instructions above",
+            "修复已执行但日志状态未完成写入，请按上方提示核对或恢复",
+        )
+        .into());
     }
     if !out.success {
         return Err(tr(

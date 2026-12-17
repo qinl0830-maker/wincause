@@ -66,6 +66,7 @@ fn bundle() -> DiagnosticBundle {
         waketimers: Some(parse_waketimers(&fx("powercfg", "waketimers.txt"))),
         wake_armed: Some(parse_wake_armed(&fx("powercfg", "wake_armed.txt"))),
         lastwake: Some(parse_lastwake(&fx("powercfg", "lastwake_empty.txt"))),
+        ..Default::default()
     };
     let input = AnalysisInput {
         events,
@@ -80,15 +81,17 @@ fn bundle() -> DiagnosticBundle {
                 driver_version: Some("32.0.15.6094".into()),
                 driver_date: Some("2026-11-20".into()),
             }],
-            crash_dump_enabled: Some(7),
+            crash_dump_enabled: Some(0),
             minidump_count: Some(0),
             ..Default::default()
         }),
         skipped: vec![],
+        warnings: vec![],
         now: Some(now()),
         window_days: 7,
         fix_context: Some(FixContext {
-            crash_dump_enabled: Some(7),
+            crash_dump_enabled: Some(0),
+            crash_dump_state: Some(diag_core::fix::CrashDumpState::Present { value: 0 }),
             minidump_count: Some(0),
             backup_dir: r"C:\ProgramData\wincause\backup".into(),
             stamp: "20261217-120000".into(),
@@ -267,7 +270,7 @@ fn fixes_are_reversible_and_exact() {
     );
     assert_eq!(
         m.undo[0].display(),
-        r"reg add HKLM\SYSTEM\CurrentControlSet\Control\CrashControl /v CrashDumpEnabled /t REG_DWORD /d 7 /f"
+        r"reg add HKLM\SYSTEM\CurrentControlSet\Control\CrashControl /v CrashDumpEnabled /t REG_DWORD /d 0 /f"
     );
     let w = &b.fixes[2];
     assert_eq!(
@@ -406,10 +409,13 @@ fn export_preserves_four_octet_versions_and_survives_enum_collision_username() {
 
 #[test]
 fn fixes_handle_chinese_ids_missing_dword_undo_and_command_validation() {
-    use diag_core::fix::{suggest, validate_command, CommandLine};
+    use diag_core::fix::{
+        suggest, validate_command, validate_undo_command, CommandLine, CrashDumpState,
+    };
 
     let fixes = suggest(&FixContext {
         crash_dump_enabled: None,
+        crash_dump_state: Some(CrashDumpState::Missing),
         minidump_count: Some(0),
         bugcheck_seen: true,
         wake_armed: vec![
@@ -426,6 +432,48 @@ fn fixes_handle_chinese_ids_missing_dword_undo_and_command_validation() {
         fixes[0].undo[0].display(),
         r"reg delete HKLM\SYSTEM\CurrentControlSet\Control\CrashControl /v CrashDumpEnabled /f"
     );
+
+    // S8 & I13: Unknown read error OR existing Automatic dump (7) must NOT suggest `enable-minidump`.
+    let unknown_fixes = suggest(&FixContext {
+        crash_dump_state: Some(CrashDumpState::Unknown {
+            reason: Some("access denied".into()),
+        }),
+        minidump_count: Some(0),
+        bugcheck_seen: true,
+        ..Default::default()
+    });
+    assert!(
+        unknown_fixes.is_empty(),
+        "S8: Unknown state must not emit reg delete"
+    );
+
+    let auto_dump_fixes = suggest(&FixContext {
+        crash_dump_state: Some(CrashDumpState::Present { value: 7 }),
+        minidump_count: Some(0),
+        bugcheck_seen: true,
+        ..Default::default()
+    });
+    assert!(
+        auto_dump_fixes.is_empty(),
+        "I13: Automatic dump (7) must not downgrade to 3"
+    );
+
+    // S6: validate_undo_command rejects `reg export` and `/devicedisablewake`.
+    assert!(validate_undo_command(&CommandLine::new(
+        "reg",
+        &[
+            "export",
+            diag_core::fix::CRASH_CONTROL_KEY,
+            r"C:\Backup\x.reg",
+            "/y"
+        ]
+    ))
+    .is_err());
+    assert!(validate_undo_command(&CommandLine::new(
+        "powercfg",
+        &["/devicedisablewake", "Mouse"]
+    ))
+    .is_err());
     // All wake fix IDs must be distinct and non-empty.
     let wake_ids: std::collections::BTreeSet<&str> =
         fixes[1..].iter().map(|f| f.id.as_str()).collect();
@@ -489,6 +537,7 @@ fn timeline_handles_overnight_dump_distinct_crashes_and_exact_collapse_windows()
             source: BugCheckSource::DumpFile,
             culprit: None,
             symbol_module: None,
+            live_dump: false,
         },
         provider: None,
         event_id: None,
@@ -498,6 +547,7 @@ fn timeline_handles_overnight_dump_distinct_crashes_and_exact_collapse_windows()
         occurrence_times: vec![t0],
         snapshot: false,
         tier: EvidenceTier::OfflineQuickCheck,
+        source_host: None,
     };
     // Next morning (9 hours later) KP41 with same code 0x116 pairs with the overnight dump.
     let kp41_next_morning = Incident {
@@ -520,6 +570,7 @@ fn timeline_handles_overnight_dump_distinct_crashes_and_exact_collapse_windows()
         occurrence_times: vec![t0 + Duration::hours(9)],
         snapshot: false,
         tier: EvidenceTier::EventLog,
+        source_host: None,
     };
     // A second crash 15 minutes later with a DIFFERENT bug check code must NOT merge.
     let second_crash = Incident {
@@ -533,6 +584,7 @@ fn timeline_handles_overnight_dump_distinct_crashes_and_exact_collapse_windows()
             source: BugCheckSource::EventLog,
             culprit: None,
             symbol_module: None,
+            live_dump: false,
         },
         provider: Some("Microsoft-Windows-WER-SystemErrorReporting".into()),
         event_id: Some(1001),
@@ -542,6 +594,7 @@ fn timeline_handles_overnight_dump_distinct_crashes_and_exact_collapse_windows()
         occurrence_times: vec![t0 + Duration::hours(9) + Duration::minutes(15)],
         snapshot: false,
         tier: EvidenceTier::EventLog,
+        source_host: None,
     };
     // Sliding TDR at t0-50m and t0+5m collapses into one row, but neither timestamp is in [t0-15m, t0]!
     let tdr1 = Incident {
@@ -559,6 +612,7 @@ fn timeline_handles_overnight_dump_distinct_crashes_and_exact_collapse_windows()
         occurrence_times: vec![t0 - Duration::minutes(50)],
         snapshot: false,
         tier: EvidenceTier::EventLog,
+        source_host: None,
     };
     let mut tdr2 = tdr1.clone();
     tdr2.time = t0 + Duration::minutes(5);
@@ -580,4 +634,329 @@ fn timeline_handles_overnight_dump_distinct_crashes_and_exact_collapse_windows()
         "straddling collapsed TDR must not be treated as precursor: {:?}",
         chains[0].precursors
     );
+}
+
+#[test]
+fn round2_s1_s11_s12_i1_i4_i5_i15_g8_end_to_end_regressions() {
+    use chrono::Duration;
+
+    // S1: Usernames `system` / `info` in AppCrash.fault_offset and custom rule references MUST be redacted.
+    let mut b = bundle();
+    b.incidents.push(Incident {
+        id: 999,
+        time: now(),
+        severity: Severity::Error,
+        kind: IncidentKind::AppCrash {
+            app: "app.exe".into(),
+            app_version: Some("1.2.3.4".into()),
+            module: "m.dll".into(),
+            module_version: None,
+            exception_code: Some("system".into()),
+            fault_offset: Some("info".into()),
+            app_path: Some(r"C:\Users\system\app.exe".into()),
+        },
+        provider: Some("Application Error".into()),
+        event_id: Some(1000),
+        summary: Text::new("app crash", "app crash"),
+        repeat_count: 1,
+        last_seen: None,
+        occurrence_times: vec![now()],
+        snapshot: false,
+        tier: EvidenceTier::EventLog,
+        source_host: None,
+    });
+    b.findings[0]
+        .references
+        .push(r"C:\Users\info\private.md".into());
+    let ctx =
+        RedactionContext::from_env([("USERNAME", "system"), ("USERPROFILE", r"C:\Users\info")]);
+    let exp = build_export(&b, ctx, Lang::En).unwrap();
+    let audit = exp.bundle.redaction.as_ref().unwrap();
+    assert!(
+        audit.residual_check_passed,
+        "{:?}",
+        audit.residual_categories
+    );
+    let ac = exp.bundle.incidents.iter().find(|i| i.id == 999).unwrap();
+    match &ac.kind {
+        IncidentKind::AppCrash {
+            exception_code,
+            fault_offset,
+            ..
+        } => {
+            assert_ne!(exception_code.as_deref(), Some("system"));
+            assert_ne!(fault_offset.as_deref(), Some("info"));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!exp.json.contains(r"C:\Users\info\private.md"));
+
+    // S11: Header-only debugger output on a dump NEVER elevates timeline incident to SymbolVerified/High.
+    let mut dump_raw = SynthDump {
+        bugcheck_code: 0x116,
+        params: [0, 0xfffff80008123456, 0, 0],
+        ..Default::default()
+    }
+    .with_typical_drivers();
+    let mut da = diag_core::dump::analyze_dump_bytes("hdr.dmp", &dump_raw.build(), &[]).unwrap();
+    da.symbol = Some(diag_core::symbols::parse_analyze_output(
+        "Bugcheck Analysis\nBUGCHECK_CODE: 116\n",
+        "cdb",
+    ));
+    let b_sym = analyze(
+        AnalysisInput {
+            dumps: vec![da],
+            now: Some(now()),
+            window_days: 7,
+            ..Default::default()
+        },
+        &RuleSet::builtin(),
+        &TimelineConfig::default(),
+    );
+    let gf = finding(&b_sym, "bsod-graphics");
+    assert_eq!(gf.len(), 1);
+    assert_eq!(gf[0].tier, EvidenceTier::OfflineQuickCheck);
+    assert!(gf[0].confidence <= Confidence::Medium);
+
+    // I1: 0x141 live dump does NOT count as a rebooting BSOD crash chain; out-of-window dump excluded.
+    dump_raw.bugcheck_code = 0x141;
+    let live_da =
+        diag_core::dump::analyze_dump_bytes("live141.dmp", &dump_raw.build(), &[]).unwrap();
+    let b_live = analyze(
+        AnalysisInput {
+            dumps: vec![live_da],
+            now: Some(now()),
+            window_days: 7,
+            ..Default::default()
+        },
+        &RuleSet::builtin(),
+        &TimelineConfig::default(),
+    );
+    assert!(
+        b_live.chains.is_empty(),
+        "0x141 live dump must not create a BSOD chain"
+    );
+    assert!(!finding(&b_live, "gpu-live-dump").is_empty());
+
+    let old_da = diag_core::dump::analyze_dump_bytes(
+        "old.dmp",
+        &SynthDump {
+            bugcheck_code: 0x116,
+            ..Default::default()
+        }
+        .with_typical_drivers()
+        .build(),
+        &[],
+    )
+    .unwrap();
+    let future_now: DateTime<Utc> = "2027-02-15T12:00:00Z".parse().unwrap();
+    let b_old = analyze(
+        AnalysisInput {
+            dumps: vec![old_da],
+            now: Some(future_now),
+            window_days: 1,
+            ..Default::default()
+        },
+        &RuleSet::builtin(),
+        &TimelineConfig::default(),
+    );
+    assert!(
+        b_old.chains.is_empty(),
+        "expired dump must not generate a crash chain"
+    );
+    assert!(!b_old.warnings.is_empty());
+
+    // S12: Pure Power-Troubleshooter event input triggers WakeDiagnosis (never None).
+    let wake_ev =
+        diag_core::events::parse_event_xml(&fx("events", "power_troubleshooter_1.xml")).unwrap();
+    let b_wake = analyze(
+        AnalysisInput {
+            events: vec![wake_ev],
+            now: Some(now()),
+            window_days: 7,
+            ..Default::default()
+        },
+        &RuleSet::builtin(),
+        &TimelineConfig::default(),
+    );
+    let w = b_wake
+        .wake
+        .as_ref()
+        .expect("wake events must produce WakeDiagnosis");
+    assert_eq!(w.wake_events.len(), 1);
+
+    // I4: Two same-code KP41 crashes 10 h apart + 1 early dump produce TWO separate chains,
+    // and the second KP41 still triggers `kp41-bugcheck-without-dump`.
+    let t0: DateTime<Utc> = "2026-12-16T00:00:00Z".parse().unwrap();
+    let mk_ev_kp41 = |t: DateTime<Utc>, code: u32, p1: u64, rid: u64| WinEvent {
+        provider: "Microsoft-Windows-Kernel-Power".into(),
+        event_id: 41,
+        level: 1,
+        channel: "System".into(),
+        time: t,
+        computer: Some("HOST1".into()),
+        record_id: Some(rid),
+        data: [
+            ("BugcheckCode".into(), code.to_string()),
+            ("BugcheckParameter1".into(), format!("0x{p1:x}")),
+            ("PowerButtonTimestamp".into(), "0".into()),
+            ("SleepInProgress".into(), "0".into()),
+        ]
+        .into_iter()
+        .collect(),
+        data_list: vec![],
+    };
+    let early_dump = diag_core::dump::analyze_dump_bytes(
+        "early.dmp",
+        &SynthDump {
+            bugcheck_code: 0x116,
+            filetime: diag_core::dump::utc_to_filetime(t0),
+            ..Default::default()
+        }
+        .with_typical_drivers()
+        .build(),
+        &[],
+    )
+    .unwrap();
+    let b_twice = analyze(
+        AnalysisInput {
+            events: vec![
+                mk_ev_kp41(t0 + Duration::minutes(5), 0x116, 1, 10),
+                mk_ev_kp41(t0 + Duration::hours(10), 0x116, 2, 11),
+            ],
+            dumps: vec![early_dump],
+            now: Some(t0 + Duration::hours(12)),
+            window_days: 7,
+            ..Default::default()
+        },
+        &RuleSet::builtin(),
+        &TimelineConfig::default(),
+    );
+    assert_eq!(
+        b_twice.chains.len(),
+        2,
+        "two 10h-apart same-code KP41 must stay 2 chains"
+    );
+    assert_eq!(
+        finding(&b_twice, "kp41-bugcheck-without-dump").len(),
+        1,
+        "second unpaired KP41 must still report missing dump"
+    );
+
+    // I4: Mismatched dump (0x116) must NOT suppress `kp41-bugcheck-without-dump` for 0x9F KP41.
+    let diff_dump = diag_core::dump::analyze_dump_bytes(
+        "d116.dmp",
+        &SynthDump {
+            bugcheck_code: 0x116,
+            filetime: diag_core::dump::utc_to_filetime(t0),
+            ..Default::default()
+        }
+        .with_typical_drivers()
+        .build(),
+        &[],
+    )
+    .unwrap();
+    let b_diff = analyze(
+        AnalysisInput {
+            events: vec![mk_ev_kp41(t0 + Duration::minutes(3), 0x9F, 3, 20)],
+            dumps: vec![diff_dump],
+            now: Some(t0 + Duration::hours(1)),
+            window_days: 7,
+            ..Default::default()
+        },
+        &RuleSet::builtin(),
+        &TimelineConfig::default(),
+    );
+    assert_eq!(b_diff.chains.len(), 2);
+    assert_eq!(finding(&b_diff, "kp41-bugcheck-without-dump").len(), 1);
+
+    // I15: Unrounded numeric thresholds (79.96 < 80.0 and 3.04 > 3.0) + TDR x2 wording + G8 custom bugcheck rule.
+    let ss_edge = diag_core::power::SleepStudyReport {
+        sessions: vec![diag_core::power::SleepSession {
+            kind: Some("2".into()),
+            duration_secs: Some(3600.0),
+            drips_percent: Some(79.96),
+            drain_rate_percent_per_hour: Some(3.04),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let b_edge = analyze(
+        AnalysisInput {
+            wake: Some(WakeInputs {
+                capabilities: Some(diag_core::power::SleepCapabilities {
+                    s0_low_power_idle: true,
+                    ..Default::default()
+                }),
+                sleepstudy: Some(ss_edge.clone()),
+                ..Default::default()
+            }),
+            now: Some(now()),
+            window_days: 7,
+            ..Default::default()
+        },
+        &RuleSet::builtin(),
+        &TimelineConfig::default(),
+    );
+    assert_eq!(finding(&b_edge, "standby-low-drips").len(), 1);
+    assert_eq!(finding(&b_edge, "standby-high-drain").len(), 1);
+
+    // S14: S3 device must NOT trigger S0ix `standby-low-drips`.
+    let b_s3 = analyze(
+        AnalysisInput {
+            wake: Some(WakeInputs {
+                capabilities: Some(diag_core::power::SleepCapabilities {
+                    s3: true,
+                    ..Default::default()
+                }),
+                sleepstudy: Some(ss_edge),
+                ..Default::default()
+            }),
+            now: Some(now()),
+            window_days: 7,
+            ..Default::default()
+        },
+        &RuleSet::builtin(),
+        &TimelineConfig::default(),
+    );
+    assert!(finding(&b_s3, "standby-low-drips").is_empty());
+
+    // G8: Custom rule matching `when.facts.bugcheck_code` suppresses `bsod-generic`.
+    let mut rules = RuleSet::builtin();
+    rules
+        .merge_toml(
+            r#"
+[[rule]]
+id = "custom-dead"
+kinds = ["bug_check"]
+when.facts = { bugcheck_code = "^0xdead$" }
+title.en = "Custom 0xDEAD"
+explain.en = "Explained."
+"#,
+        )
+        .unwrap();
+    let dead_dump = diag_core::dump::analyze_dump_bytes(
+        "dead.dmp",
+        &SynthDump {
+            bugcheck_code: 0xDEAD,
+            filetime: diag_core::dump::utc_to_filetime(t0),
+            ..Default::default()
+        }
+        .with_typical_drivers()
+        .build(),
+        &[],
+    )
+    .unwrap();
+    let b_custom = analyze(
+        AnalysisInput {
+            dumps: vec![dead_dump],
+            now: Some(t0 + Duration::hours(1)),
+            window_days: 7,
+            ..Default::default()
+        },
+        &rules,
+        &TimelineConfig::default(),
+    );
+    assert_eq!(finding(&b_custom, "custom-dead").len(), 1);
+    assert!(finding(&b_custom, "bsod-generic").is_empty());
 }

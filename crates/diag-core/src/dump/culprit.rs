@@ -2,7 +2,7 @@
 //! driver ranges and scores the matches. Every candidate states *why* it was
 //! picked so a reader can judge it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -71,6 +71,10 @@ const MICROSOFT_CORE: &[&str] = &[
     "usbccgp.sys",
     "hidclass.sys",
     "hidusb.sys",
+    "hidparse.sys",
+    "kbdhid.sys",
+    "mouhid.sys",
+    "mshidkmdf.sys",
     "kbdclass.sys",
     "mouclass.sys",
     "i8042prt.sys",
@@ -305,9 +309,11 @@ pub fn rank(dump: &KernelDump, recently_changed: &[String]) -> Vec<CulpritCandid
         }
     }
 
-    // 4. Raw stack scan.
+    // 4. Raw stack scan (deduplicate identical raw values so one repeated pointer
+    // cannot artificially multiply hits or score).
+    let unique_stack: BTreeSet<u64> = dump.stack_values.iter().copied().collect();
     let mut hits: BTreeMap<&str, (u32, bool)> = BTreeMap::new();
-    for &v in &dump.stack_values {
+    for v in unique_stack {
         if let Some(d) = find(v) {
             let e = hits.entry(d.name.as_str()).or_insert((0, d.microsoft_core));
             e.0 += 1;
@@ -315,41 +321,58 @@ pub fn rank(dump: &KernelDump, recently_changed: &[String]) -> Vec<CulpritCandid
     }
     for (name, (n, core)) in hits {
         add(&mut map, name, core, CandidateSource::StackScan { hits: n },
-            format!("{n} value(s) in the saved stack region point into {name} (raw scan, not an unwound stack)"),
+            format!("{n} distinct value(s) in the saved stack region point into {name} (raw scan, not an unwound stack)"),
             if core { 0 } else { 10 + 5 * n.min(8) }, Confidence::Low, EvidenceTier::StackScanHeuristic);
     }
 
-    // 5. Assemble, boost recently changed drivers.
-    let changed: Vec<String> = recently_changed
+    // 5. Assemble, boost recently changed drivers using EXACT normalized binary basename
+    // matching (never substring matching like `audio` -> `audiofilter`, and never `.inf`
+    // guessing without device evidence) (I3).
+    let normalize_binary_stem = |raw: &str| -> Option<String> {
+        let base = raw
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(raw)
+            .trim()
+            .to_ascii_lowercase();
+        if base.is_empty() || base.ends_with(".inf") {
+            return None;
+        }
+        let stem = base
+            .strip_suffix(".sys")
+            .or_else(|| base.strip_suffix(".dll"))
+            .or_else(|| base.strip_suffix(".exe"))
+            .unwrap_or(&base)
+            .to_string();
+        (!stem.is_empty()).then_some(stem)
+    };
+    let changed: BTreeSet<String> = recently_changed
         .iter()
-        .map(|s| s.to_ascii_lowercase().trim_end_matches(".sys").to_string())
+        .filter_map(|s| normalize_binary_stem(s))
         .collect();
     let mut out: Vec<CulpritCandidate> = map
         .into_iter()
         .map(|(module, acc)| {
-            let stem = module
-                .to_ascii_lowercase()
-                .trim_end_matches(".sys")
-                .to_string();
+            let stem = normalize_binary_stem(&module);
             let recently_changed = !acc.core
-                && changed.iter().any(|c| {
-                    !c.is_empty()
-                        && (c == &stem
-                            || (c.len() >= 4
-                                && stem.len() >= 4
-                                && (c.contains(&stem) || stem.contains(c.as_str()))))
-                });
+                && stem
+                    .as_deref()
+                    .map(|st| changed.contains(st))
+                    .unwrap_or(false);
             let mut confidence = acc.confidence;
             let mut score = acc.score;
             if recently_changed {
                 score += 40;
-                confidence = confidence.raise();
+                // Pure raw stack scans always stay Low confidence even when recently changed (I3).
+                if acc.tier != EvidenceTier::StackScanHeuristic {
+                    confidence = confidence.raise();
+                }
             }
             // Offline cap.
             if confidence > Confidence::Medium {
                 confidence = Confidence::Medium;
             }
-            if acc.core {
+            if acc.core || acc.tier == EvidenceTier::StackScanHeuristic {
                 confidence = Confidence::Low;
             }
             CulpritCandidate {

@@ -300,3 +300,119 @@ fn spaced_username_at_end_of_path_with_known_ctx() {
     assert!(!out.contains("Doe"), "{out}");
     assert!(out.contains(r"C:\Users\<USER_1>"), "{out}");
 }
+
+#[test]
+fn round2_s2_s3_s4_credentials_profiles_unc_sid_ipv6_serial_and_devid() {
+    // S3: Known short username prefix must NOT truncate longer profile directory names.
+    let c_li = RedactionContext::from_env([("USERNAME", "Li")]);
+    let mut r_li = Redactor::new(c_li);
+    let p_li = r_li.redact(r#"Path C:\Users\Li Ming\docs and quoted "C:\Users\Zhao Ming""#);
+    assert!(!p_li.contains("Ming"), "truncated spaced username: {p_li}");
+    assert!(!p_li.contains("Zhao"), "leaked quoted username: {p_li}");
+    assert!(r_li.residual_check(&[&p_li]).is_empty());
+
+    let c_cn = RedactionContext::from_env([("USERNAME", "小明")]);
+    let mut r_cn = Redactor::new(c_cn);
+    let p_cn = r_cn.redact(r"C:\Users\小明王\x");
+    assert!(!p_cn.contains("王"), "truncated CJK username: {p_cn}");
+    assert!(r_cn.residual_check(&[&p_cn]).is_empty());
+
+    // S3: Extended UNC path redacts host AND custom share/folder names.
+    let mut r_unc = Redactor::new(RedactionContext::default());
+    let p_unc = r_unc.redact(r"\\?\UNC\fileserver\共享\项目");
+    for leak in ["fileserver", "共享", "项目"] {
+        assert!(!p_unc.contains(leak), "leaked {leak} in {p_unc}");
+    }
+    assert!(r_unc.residual_check(&[&p_unc]).is_empty());
+
+    // S2: Empty-user URLs, token-only URLs, short Bearer, Digest multi-param,
+    // IP-inside-password, escaped JSON quotes, XML secrets, bare tokens, short sensitive env.
+    let c_sec = RedactionContext::from_env([("DB_PASSWORD", "abc123")]);
+    assert!(
+        c_sec.secret_values.iter().any(|v| v == "abc123"),
+        "short sensitive env value should be tracked: {:?}",
+        c_sec.secret_values
+    );
+    let mut r_sec = Redactor::new(c_sec);
+    let sec_in = concat!(
+        "redis://:CanaryOnly@cache:6379\n",
+        "https://tokenonly@host:123\n",
+        "Authorization: Bearer abc123\n",
+        "Authorization: Digest username=\"Synthetic\", response=\"FAKE-RESPONSE\"\n",
+        "password=\"prefix-10.23.45.67-suffix\"\n",
+        "{\"password\":\"demo\\\"value\"}\n",
+        "<Password>NOT_A_SECRET</Password>\n",
+        "bare ghp_1234567890abcdef and sk-proj-abcdef1234567890\n",
+        "standalone abc123 leaked\n",
+    );
+    let sec_out = r_sec.redact(sec_in);
+    for leak in [
+        "CanaryOnly",
+        "tokenonly",
+        "abc123",
+        "Synthetic",
+        "FAKE-RESPONSE",
+        "prefix",
+        "10.23.45.67",
+        "suffix",
+        "demo",
+        "value",
+        "NOT_A_SECRET",
+        "ghp_1234567890abcdef",
+        "sk-proj-abcdef1234567890",
+    ] {
+        assert!(!sec_out.contains(leak), "S2 leaked {leak:?} in:\n{sec_out}");
+    }
+    let res = r_sec.residual_check(&[&sec_out]);
+    assert!(
+        res.is_empty(),
+        "S2 unexpected residual {res:?} in:\n{sec_out}"
+    );
+
+    // S2: Self-check must independently catch partial placeholder overlap and bare tokens.
+    let leak_res = r_sec.residual_check(&[
+        "password=\"prefix-<IP4_PRIV_1>-suffix\" bare sk-proj-abcdef1234567890 <Password>RAW</Password>",
+    ]);
+    assert!(
+        leak_res.contains(&"secret".to_string()),
+        "residual check failed to catch secret leak: {leak_res:?}"
+    );
+
+    // S4: All-alpha DeviceInstanceID, Entra SID (S-1-12-1), single-group IPv6 + bracketed IPv6,
+    // XML SerialNumber, spaced Serial Number.
+    let mut r_id = Redactor::new(RedactionContext::default());
+    let id_in = concat!(
+        "USB\\VID_1234&PID_5678\\TESTSERIAL ",
+        "S-1-12-1-111-222-333-444 ",
+        "fd00:: fe80::%12 [2001:db8::1]:443 ::ffff:192.168.1.1 [fe80::a%12]:80 ",
+        "<SerialNumber>FAKE000123</SerialNumber> ",
+        "Serial Number: TEST 123456",
+    );
+    let id_out = r_id.redact(id_in);
+    for leak in [
+        "TESTSERIAL",
+        "S-1-12-1-111-222-333-444",
+        "fd00::",
+        "fe80::%12",
+        "2001:db8::1",
+        "192.168.1.1",
+        "fe80::a%12",
+        "FAKE000123",
+        "TEST",
+        "123456",
+    ] {
+        assert!(!id_out.contains(leak), "S4 leaked {leak:?} in:\n{id_out}");
+    }
+    assert!(
+        r_id.residual_check(&[&id_out]).is_empty(),
+        "S4 unexpected residual in:\n{id_out}"
+    );
+    // Independent residual scan catches S4 leftovers.
+    let id_res = r_id.residual_check(&[id_in]);
+    for cat in ["device_id", "sid", "ipv6", "serial"] {
+        assert!(
+            id_res.contains(&cat.to_string()),
+            "S4 residual missed {cat}: {id_res:?}"
+        );
+    }
+}

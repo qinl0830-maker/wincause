@@ -21,11 +21,12 @@ pub struct SleepCapabilities {
     pub source: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SleepModel {
     ModernStandbyS0ix,
     S3,
+    #[default]
     Unknown,
 }
 
@@ -90,11 +91,13 @@ pub fn parse_available_sleep_states(text: &str) -> SleepCapabilities {
             if lower.contains("network connected")
                 || l.contains("网络已连接")
                 || l.contains("已连接网络")
+                || l.contains("连接的网络")
             {
                 caps.s0_network_connected = Some(true);
             } else if lower.contains("network disconnected")
                 || l.contains("网络已断开")
                 || l.contains("断开网络")
+                || l.contains("断开的网络")
             {
                 caps.s0_network_connected = Some(false);
             }
@@ -121,10 +124,40 @@ pub struct PowerRequest {
     pub detail: Option<String>,
 }
 
-static SECTION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([A-Z][A-Z ]+):\s*$").unwrap());
+static SECTION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^([A-Z][A-Z ]+)[:：]\s*$").unwrap());
 static TAGGED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\[([A-Z ]+)\]\s*(.+)$").unwrap());
 
-/// Parse `powercfg /requests`.
+fn normalize_request_section(line: &str) -> Option<&'static str> {
+    let trimmed = line.trim();
+    let header = trimmed
+        .strip_suffix(':')
+        .or_else(|| trimmed.strip_suffix('：'))?
+        .trim();
+    if header.is_empty() || header.starts_with('[') {
+        return None;
+    }
+    match header.to_ascii_uppercase().as_str() {
+        "DISPLAY" => return Some("DISPLAY"),
+        "SYSTEM" => return Some("SYSTEM"),
+        "AWAYMODE" | "AWAY MODE" => return Some("AWAYMODE"),
+        "EXECUTION" => return Some("EXECUTION"),
+        "PERFBOOST" | "PERF BOOST" => return Some("PERFBOOST"),
+        "ACTIVELOCKSCREEN" | "ACTIVE LOCKSCREEN" => return Some("ACTIVELOCKSCREEN"),
+        _ => {}
+    }
+    match header {
+        "显示" => Some("DISPLAY"),
+        "系统" => Some("SYSTEM"),
+        "离开模式" => Some("AWAYMODE"),
+        "执行" => Some("EXECUTION"),
+        "性能提升" => Some("PERFBOOST"),
+        "活动锁定屏幕" => Some("ACTIVELOCKSCREEN"),
+        _ => None,
+    }
+}
+
+/// Parse `powercfg /requests` (English and Simplified Chinese).
 pub fn parse_requests(text: &str) -> Vec<PowerRequest> {
     let mut out: Vec<PowerRequest> = Vec::new();
     let mut category = String::new();
@@ -135,14 +168,30 @@ pub fn parse_requests(text: &str) -> Vec<PowerRequest> {
             last_in_category = false;
             continue;
         }
+        if let Some(norm) = normalize_request_section(l) {
+            category = norm.to_string();
+            last_in_category = false;
+            continue;
+        }
         if let Some(c) = SECTION.captures(l) {
             category = c[1].trim().to_string();
             last_in_category = false;
             continue;
         }
+        // Unindented unknown section header ending with `:`/`：` clears previous category
+        // so items underneath never inherit the wrong section.
+        if indent(raw) == 0 && (l.ends_with(':') || l.ends_with('：')) && !l.starts_with('[') {
+            category.clear();
+            last_in_category = false;
+            continue;
+        }
         if let Some(c) = TAGGED.captures(l) {
             out.push(PowerRequest {
-                category: category.clone(),
+                category: if category.is_empty() {
+                    "UNKNOWN".to_string()
+                } else {
+                    category.clone()
+                },
                 requester_type: c[1].trim().to_string(),
                 name: c[2].trim().to_string(),
                 detail: None,
@@ -152,6 +201,11 @@ pub fn parse_requests(text: &str) -> Vec<PowerRequest> {
         }
         // Free text after a tagged line is the requester's reason.
         if last_in_category {
+            let clean = l.trim_end_matches(['.', '。']);
+            if clean.eq_ignore_ascii_case("none") || clean == "无" {
+                last_in_category = false;
+                continue;
+            }
             if let Some(r) = out.last_mut() {
                 r.detail = Some(match r.detail.take() {
                     Some(d) => format!("{d} {l}"),
@@ -176,10 +230,12 @@ pub struct WakeTimer {
 static TIMER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[([A-Z ]+)\]\s*(.+)$").unwrap());
 static EXPIRES_EN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(.*?)\s+expires at\s+(.+?)\.?$").unwrap());
-static EXPIRES_ZH: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(.*?)\s*设置的计时器将于\s*(.+?)\s*过期[。.]?$").unwrap());
+static EXPIRES_ZH_AT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(.*?)\s*设置的计时器(?:在|将于|将在)\s*(.+?)\s*过期(?:\s*[（(]\s*位于\s*(.+?)\s*上\s*[）)])?[。.]?$")
+        .unwrap()
+});
 
-/// Parse `powercfg /waketimers` (English and Chinese output, including multiline reasons).
+/// Parse `powercfg /waketimers` (English and Chinese output, including Win11 zh-CN format).
 pub fn parse_waketimers(text: &str) -> Vec<WakeTimer> {
     let mut out: Vec<WakeTimer> = Vec::new();
     for raw in text.lines() {
@@ -191,8 +247,17 @@ pub fn parse_waketimers(text: &str) -> Vec<WakeTimer> {
             let rest = c[2].trim();
             let (owner, expires) = if let Some(e) = EXPIRES_EN.captures(rest) {
                 (e[1].trim().to_string(), Some(e[2].trim().to_string()))
-            } else if let Some(e) = EXPIRES_ZH.captures(rest) {
-                (e[1].trim().to_string(), Some(e[2].trim().to_string()))
+            } else if let Some(e) = EXPIRES_ZH_AT.captures(rest) {
+                let tm = e[2].trim();
+                let exp = match e
+                    .get(3)
+                    .map(|m| m.as_str().trim())
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(dt) => format!("{tm} {dt}"),
+                    None => tm.to_string(),
+                };
+                (e[1].trim().to_string(), Some(exp))
             } else {
                 (rest.to_string(), None)
             };
@@ -239,7 +304,8 @@ pub struct LastWake {
     pub sources: Vec<String>,
 }
 
-static COUNT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"-\s*(\d+)\s*$").unwrap());
+static COUNT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(?:count|计数)\s*[-:：]\s*(\d+)\s*$").unwrap());
 
 /// Parse `powercfg /lastwake` (English and Chinese, including non-device wake sources).
 pub fn parse_lastwake(text: &str) -> LastWake {

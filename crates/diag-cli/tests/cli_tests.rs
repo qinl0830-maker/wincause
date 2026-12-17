@@ -74,9 +74,10 @@ fn scan_and_export_ai_preserve_dotted_out_paths() {
 }
 
 #[test]
-fn fix_apply_refuses_piped_stdin_and_offline_apply() {
+fn fix_apply_separately_rejects_offline_plan_and_non_tty_preview_and_days_zero() {
     let fx = fixtures();
-    let mut child = Command::new(bin())
+    // G5 (case 1): Offline plan rejection checked explicitly by error reason.
+    let off = Command::new(bin())
         .args([
             "--lang",
             "en",
@@ -89,18 +90,119 @@ fn fix_apply_refuses_piped_stdin_and_offline_apply() {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .output()
         .unwrap();
-    {
-        use std::io::Write;
-        let _ = child
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(b"disable-wake-hid-keyboard-device\n");
-    }
-    let out = child.wait_with_output().unwrap();
-    assert!(!out.status.success(), "offline/piped fix --apply must fail");
+    assert!(!off.status.success());
+    let off_err = String::from_utf8_lossy(&off.stderr);
+    assert!(
+        off_err.contains("offline inputs can only be listed"),
+        "expected offline rejection, got: {off_err}"
+    );
+
+    // S5: `export-ai --preview` refuses redirected stdout/stdin BEFORE printing any originals.
+    let prev = Command::new(bin())
+        .args([
+            "--lang",
+            "en",
+            "export-ai",
+            "--events-xml",
+            fx.join("events/scenario_wevtutil.xml").to_str().unwrap(),
+            "--now",
+            "2026-12-17T12:00:00Z",
+            "--preview",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(
+        !prev.status.success(),
+        "--preview must fail on redirected stdout/stdin"
+    );
+    assert!(
+        prev.stdout.is_empty(),
+        "S5: redirected --preview must NOT emit any preview output before aborting: {}",
+        String::from_utf8_lossy(&prev.stdout)
+    );
+
+    // S12: `wake --json` with pure Power-Troubleshooter event input must NOT output `null`.
+    let wake_only = Command::new(bin())
+        .args([
+            "--lang",
+            "en",
+            "wake",
+            "--events-xml",
+            fx.join("events/power_troubleshooter_1.xml")
+                .to_str()
+                .unwrap(),
+            "--now",
+            "2026-12-17T12:00:00Z",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        wake_only.status.success(),
+        "{}",
+        String::from_utf8_lossy(&wake_only.stderr)
+    );
+    let wj = String::from_utf8_lossy(&wake_only.stdout);
+    assert!(
+        wj.trim() != "null" && wj.contains("USB Composite"),
+        "S12: wake --json returned: {wj}"
+    );
+
+    // S9: `bsod --symbol-path srv*...` without `--symbols` must fail closed.
+    let bad_sym = Command::new(bin())
+        .args([
+            "--lang",
+            "en",
+            "bsod",
+            "--no-live",
+            "--symbol-path",
+            "srv*C:\\cache*https://msdl.microsoft.com/download/symbols",
+            fx.join("dumps/valid_triage_0x116.dmp").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_sym.status.success());
+    let sym_err = String::from_utf8_lossy(&bad_sym.stderr);
+    assert!(sym_err.contains("without explicit --symbols"), "{sym_err}");
+
+    // G7: `--days 0` is rejected by CLI argument validation.
+    let bad_days = Command::new(bin())
+        .args(["scan", "--days", "0", "--no-live"])
+        .output()
+        .unwrap();
+    assert!(!bad_days.status.success());
+
+    // I16: `Format::Both` atomic export fails without writing `.md` when `.json` target is a directory.
+    let tmp = std::env::temp_dir().join(format!("wincause-atomic-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("rep.json")).unwrap();
+    let atom = Command::new(bin())
+        .args([
+            "--lang",
+            "en",
+            "export-ai",
+            "--events-xml",
+            fx.join("events/scenario_wevtutil.xml").to_str().unwrap(),
+            "--now",
+            "2026-12-17T12:00:00Z",
+            "--format",
+            "both",
+            "--out",
+            tmp.join("rep").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!atom.status.success());
+    assert!(
+        !tmp.join("rep.md").exists(),
+        "I16: rep.md must NOT be written when rep.json is a directory"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[test]

@@ -24,20 +24,53 @@ fn params_from(ev: &WinEvent, prefix: &str) -> [Hex64; 4] {
     p
 }
 
+/// Validate and normalize an exception code to lowercase hex without `0x` (e.g. `c0000005`).
+/// Rejects malformed/non-hex strings so untrusted text cannot piggyback on `ExceptionCode`.
+pub fn parse_exception_code(code: &str) -> Option<String> {
+    let raw = code.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        let low = hex.to_ascii_lowercase();
+        if !low.is_empty() && low.len() <= 8 && low.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Some(low);
+        }
+        return None;
+    }
+    // Some locales/logs print NTSTATUS as a signed 32-bit decimal (e.g. `-1073741819`).
+    if raw.starts_with('-') || (raw.chars().all(|c| c.is_ascii_digit()) && raw.len() > 8) {
+        if let Ok(v) = raw.parse::<i64>() {
+            return Some(format!("{:08x}", v as u32));
+        }
+        return None;
+    }
+    let low = raw.to_ascii_lowercase();
+    if low.len() <= 8 && low.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(low)
+    } else {
+        None
+    }
+}
+
 /// Normalize an exception code to lowercase hex without `0x` (e.g. `c0000005`).
 pub fn norm_exception(code: &str) -> String {
-    let t = code
-        .trim()
-        .trim_start_matches("0x")
-        .trim_start_matches("0X")
-        .to_ascii_lowercase();
-    // Some locales/logs print it as a signed decimal.
-    if !t.is_empty() && t.chars().all(|c| c.is_ascii_digit() || c == '-') && t.len() > 8 {
-        if let Ok(v) = t.parse::<i64>() {
-            return format!("{:08x}", v as u32);
-        }
+    parse_exception_code(code).unwrap_or_default()
+}
+
+/// Validate a faulting offset (optional `0x` prefix + 1..=16 hex digits).
+/// Returns `None` if malformed so arbitrary text cannot leak through `FaultingOffset`.
+pub fn parse_fault_offset(offset: &str) -> Option<String> {
+    let raw = offset.trim();
+    let hex = raw
+        .strip_prefix("0x")
+        .or_else(|| raw.strip_prefix("0X"))
+        .unwrap_or(raw);
+    if !hex.is_empty() && hex.len() <= 16 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(format!("0x{}", hex.to_ascii_lowercase()))
+    } else {
+        None
     }
-    t
 }
 
 /// Classify one event. Returns `None` for events wincause does not model.
@@ -120,12 +153,37 @@ pub fn classify(ev: &WinEvent) -> Option<(IncidentKind, Severity, Text)> {
     }
 
     if is("Microsoft-Windows-Power-Troubleshooter") && id == 1 {
-        let src = ev.get("WakeSourceText").map(String::from);
+        let raw_type = ev.get("WakeSourceType").map(String::from);
+        let decoded_type = raw_type.as_deref().map(|t| match t.trim() {
+            "0" => "Unknown".to_string(),
+            "1" => "Power Button".to_string(),
+            "4" => "Fixed Feature".to_string(),
+            "5" => "Device".to_string(),
+            "6" => "Wake Timer".to_string(),
+            "7" => "ACPI".to_string(),
+            other => other.to_string(),
+        });
+        let timer_owner = ev.get("WakeTimerOwner").map(String::from);
+        let timer_context = ev.get("WakeTimerContext").map(String::from);
+        let src = ev
+            .get("WakeSourceText")
+            .map(String::from)
+            .or_else(|| timer_owner.as_ref().map(|o| format!("Wake Timer: {o}")))
+            .or_else(|| {
+                decoded_type
+                    .as_ref()
+                    .filter(|t| !t.eq_ignore_ascii_case("unknown"))
+                    .cloned()
+            });
         let s = src.clone().unwrap_or_else(|| "unknown".into());
         return Some((
             IncidentKind::Wake {
                 source: src,
                 sleep_time: ev.get("SleepTime").map(String::from),
+                wake_time: ev.get("WakeTime").map(String::from),
+                wake_source_type: decoded_type,
+                wake_timer_owner: timer_owner,
+                wake_timer_context: timer_context,
             },
             Severity::Info,
             Text::new(
@@ -153,6 +211,7 @@ pub fn classify(ev: &WinEvent) -> Option<(IncidentKind, Severity, Text)> {
             .get_or_pos("param2", 1)
             .map(String::from)
             .filter(|s| s.to_ascii_lowercase().ends_with(".dmp"));
+        let live_dump = matches!(bugcheck::normalize(code), 0x117 | 0x141);
         return Some((
             IncidentKind::BugCheck {
                 code,
@@ -161,12 +220,24 @@ pub fn classify(ev: &WinEvent) -> Option<(IncidentKind, Severity, Text)> {
                 source: BugCheckSource::EventLog,
                 culprit: None,
                 symbol_module: None,
+                live_dump,
             },
-            Severity::Critical,
-            Text::new(
-                format!("Rebooted from a blue screen {}", bugcheck::label(code)),
-                format!("从蓝屏中重启，蓝屏代码 {}", bugcheck::label(code)),
-            ),
+            if live_dump {
+                Severity::Error
+            } else {
+                Severity::Critical
+            },
+            if live_dump {
+                Text::new(
+                    format!("Live kernel dump recorded {}", bugcheck::label(code)),
+                    format!("记录到实时内核转储，代码 {}", bugcheck::label(code)),
+                )
+            } else {
+                Text::new(
+                    format!("Rebooted from a blue screen {}", bugcheck::label(code)),
+                    format!("从蓝屏中重启，蓝屏代码 {}", bugcheck::label(code)),
+                )
+            },
         ));
     }
 
@@ -222,34 +293,51 @@ pub fn classify(ev: &WinEvent) -> Option<(IncidentKind, Severity, Text)> {
         ));
     }
 
-    if is("Microsoft-Windows-WHEA-Logger") && matches!(id, 17 | 18 | 19 | 20 | 46 | 47) {
-        let fatal = ev.level <= 2 && ev.level != 0;
+    if is("Microsoft-Windows-WHEA-Logger") && matches!(id, 1 | 17 | 18 | 19 | 20 | 41 | 46 | 47) {
+        // WHEA 1 and 41 also appear as informational logs (level 4 or 0); skip informational-only records.
+        if matches!(id, 1 | 41) && (ev.level == 0 || ev.level >= 4) {
+            return None;
+        }
+        // Only known fatal uncorrected WHEA IDs (18/20/46) or Critical-level records are fatal crash markers;
+        // do not infer a reboot/crash from Error level alone on WHEA 1/41.
+        let fatal = matches!(id, 18 | 20 | 46)
+            || (matches!(id, 17 | 19 | 47) && ev.level <= 2 && ev.level != 0)
+            || ev.level == 1;
         let src = ev
             .get("ErrorSource")
             .or_else(|| ev.get("Component"))
             .map(String::from);
+        let sev = if fatal {
+            Severity::Critical
+        } else if ev.level == 2 {
+            Severity::Error
+        } else {
+            Severity::Warning
+        };
+        let summary = if fatal {
+            Text::new(
+                format!("Uncorrected hardware error reported by WHEA (WHEA {id})"),
+                format!("WHEA 报告了无法纠正的硬件错误（WHEA {id}）"),
+            )
+        } else if matches!(id, 1 | 41) {
+            Text::new(
+                format!("Hardware error record reported by WHEA (WHEA {id})"),
+                format!("WHEA 报告了硬件错误记录（WHEA {id}）"),
+            )
+        } else {
+            Text::new(
+                format!("Corrected hardware error (WHEA {id}) – the hardware fixed it, but repeats point to instability"),
+                format!("已纠正的硬件错误（WHEA {id}）——硬件已自行纠正，但频繁出现说明硬件不稳定"),
+            )
+        };
         return Some((
             IncidentKind::Whea {
                 whea_id: id,
                 fatal,
-                error_source: src.clone(),
+                error_source: src,
             },
-            if fatal {
-                Severity::Critical
-            } else {
-                Severity::Warning
-            },
-            if fatal {
-                Text::new(
-                    format!("Uncorrected hardware error reported by the CPU/chipset (WHEA {id})"),
-                    format!("CPU/芯片组报告了无法纠正的硬件错误（WHEA {id}）"),
-                )
-            } else {
-                Text::new(
-                    format!("Corrected hardware error (WHEA {id}) – the hardware fixed it, but repeats point to instability"),
-                    format!("已纠正的硬件错误（WHEA {id}）——硬件已自行纠正，但频繁出现说明硬件不稳定"),
-                )
-            },
+            sev,
+            summary,
         ));
     }
 
@@ -262,21 +350,51 @@ pub fn classify(ev: &WinEvent) -> Option<(IncidentKind, Severity, Text)> {
         let driver = ev
             .get("DriverName")
             .or_else(|| ev.get("DriverFileName"))
+            .or_else(|| ev.get("ServiceName"))
             .or_else(|| ev.get_or_pos("", 1))
             .map(String::from);
         let version = ev.get("DriverVersion").map(String::from);
+        let status_raw = if id == 20001 {
+            ev.get("InstallStatus").or_else(|| ev.get("Status"))
+        } else {
+            ev.get("AddServiceStatus")
+                .or_else(|| ev.get("InstallStatus"))
+                .or_else(|| ev.get("Status"))
+        };
+        let status_val = status_raw.and_then(parse_u64_lenient).unwrap_or(0);
+        let success = status_val == 0;
         let d = driver.clone().unwrap_or_else(|| "driver".into());
+        let summary = if success {
+            if id == 20003 {
+                Text::new(
+                    format!("Driver service added/configured: {d}"),
+                    format!("已添加或配置驱动服务：{d}"),
+                )
+            } else {
+                Text::new(
+                    format!("Driver installed/updated: {d}"),
+                    format!("安装或更新了驱动：{d}"),
+                )
+            }
+        } else {
+            Text::new(
+                format!("Driver installation/service failed: {d} (status 0x{status_val:x})"),
+                format!("驱动安装或服务配置失败：{d}（状态 0x{status_val:x}）"),
+            )
+        };
         return Some((
             IncidentKind::DriverChange {
                 device,
                 driver,
                 version,
+                success,
             },
-            Severity::Info,
-            Text::new(
-                format!("Driver installed/updated: {d}"),
-                format!("安装或更新了驱动：{d}"),
-            ),
+            if success {
+                Severity::Info
+            } else {
+                Severity::Warning
+            },
+            summary,
         ));
     }
 
@@ -316,23 +434,34 @@ pub fn classify(ev: &WinEvent) -> Option<(IncidentKind, Severity, Text)> {
             .get_or_pos("ModuleName", 3)
             .unwrap_or("unknown")
             .to_string();
-        let exc = ev.get_or_pos("ExceptionCode", 6).map(norm_exception);
-        let e = exc.clone().unwrap_or_default();
+        let exc = ev
+            .get_or_pos("ExceptionCode", 6)
+            .and_then(parse_exception_code);
+        let fault_offset = ev
+            .get_or_pos("FaultingOffset", 7)
+            .and_then(parse_fault_offset);
+        let summary = match &exc {
+            Some(e) => Text::new(
+                format!("{app} crashed in {module} (exception 0x{e})"),
+                format!("{app} 崩溃，出错模块 {module}（异常 0x{e}）"),
+            ),
+            None => Text::new(
+                format!("{app} crashed in {module}"),
+                format!("{app} 崩溃，出错模块 {module}"),
+            ),
+        };
         return Some((
             IncidentKind::AppCrash {
                 app_version: ev.get_or_pos("AppVersion", 1).map(String::from),
                 module_version: ev.get_or_pos("ModuleVersion", 4).map(String::from),
-                fault_offset: ev.get_or_pos("FaultingOffset", 7).map(String::from),
+                fault_offset,
                 app_path: ev.get_or_pos("AppPath", 10).map(String::from),
                 exception_code: exc,
                 app: app.clone(),
                 module: module.clone(),
             },
             Severity::Error,
-            Text::new(
-                format!("{app} crashed in {module} (exception 0x{e})"),
-                format!("{app} 崩溃，出错模块 {module}（异常 0x{e}）"),
-            ),
+            summary,
         ));
     }
 

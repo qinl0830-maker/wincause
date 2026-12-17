@@ -254,6 +254,9 @@ pub enum IncidentKind {
         /// Module named by the symbol engine, if symbol analysis ran.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         symbol_module: Option<String>,
+        /// True for known non-rebooting live kernel dump codes (e.g. 0x117, 0x141).
+        #[serde(default)]
+        live_dump: bool,
     },
     DirtyShutdown {
         /// Shutdown timestamp reported inside Event 6008's data fields, if present.
@@ -311,6 +314,14 @@ pub enum IncidentKind {
         source: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sleep_time: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wake_time: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wake_source_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wake_timer_owner: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wake_timer_context: Option<String>,
     },
     DriverChange {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -319,6 +330,8 @@ pub enum IncidentKind {
         driver: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         version: Option<String>,
+        #[serde(default = "default_true")]
+        success: bool,
     },
     UpdateInstalled {
         title: String,
@@ -334,11 +347,15 @@ pub enum IncidentKind {
         drain_rate_percent_per_hour: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         top_offender: Option<String>,
+        #[serde(default)]
+        sleep_model: crate::power::SleepModel,
     },
     PowerRequest {
         category: String,
         requester_type: String,
         name: String,
+        #[serde(default)]
+        sleep_model: crate::power::SleepModel,
     },
     WakeTimer {
         owner: String,
@@ -377,21 +394,22 @@ impl IncidentKind {
     }
 
     /// True for crash markers used to anchor crash chains.
+    /// Live kernel dumps (0x117, 0x141) do not reboot the OS and are NOT crash markers.
     pub fn is_crash_marker(&self) -> bool {
         match self {
-            IncidentKind::KernelPower41 { .. }
-            | IncidentKind::BugCheck { .. }
-            | IncidentKind::DirtyShutdown { .. } => true,
+            IncidentKind::KernelPower41 { .. } | IncidentKind::DirtyShutdown { .. } => true,
+            IncidentKind::BugCheck { live_dump, .. } => !*live_dump,
             IncidentKind::Whea { fatal, .. } => *fatal,
             _ => false,
         }
     }
 
     pub fn is_change(&self) -> bool {
-        matches!(
-            self,
-            IncidentKind::DriverChange { .. } | IncidentKind::UpdateInstalled { .. }
-        )
+        match self {
+            IncidentKind::DriverChange { success, .. } => *success,
+            IncidentKind::UpdateInstalled { success, .. } => *success,
+            _ => false,
+        }
     }
 
     /// Key used to collapse repeated incidents ("same thing again").
@@ -458,13 +476,45 @@ pub struct Incident {
     #[serde(default)]
     pub snapshot: bool,
     pub tier: EvidenceTier,
+    /// Internal source host identity for cross-machine isolation (never serialized).
+    #[serde(skip)]
+    pub source_host: Option<String>,
 }
 
 fn one() -> u32 {
     1
 }
 
+fn default_true() -> bool {
+    true
+}
+
 impl Incident {
+    /// Exact unrounded numeric facts for rule `num_lt` / `num_gt` comparisons so display
+    /// rounding (e.g. `79.96 -> "80.0"`, `3.04 -> "3.0"`) never breaks thresholds.
+    pub fn numeric_facts(&self) -> BTreeMap<&'static str, f64> {
+        let mut n = BTreeMap::new();
+        n.insert("repeat_count", f64::from(self.repeat_count));
+        if let IncidentKind::SleepSession {
+            drips_percent,
+            duration_secs,
+            drain_rate_percent_per_hour,
+            ..
+        } = &self.kind
+        {
+            if let Some(v) = drips_percent {
+                n.insert("drips_percent", *v);
+            }
+            if let Some(v) = duration_secs {
+                n.insert("duration_secs", *v);
+            }
+            if let Some(v) = drain_rate_percent_per_hour {
+                n.insert("drain_rate_percent_per_hour", *v);
+            }
+        }
+        n
+    }
+
     /// Facts exposed to the rules engine, as strings.
     pub fn facts(&self) -> BTreeMap<&'static str, String> {
         let mut f = BTreeMap::new();
@@ -501,13 +551,16 @@ impl Incident {
             }
             IncidentKind::BugCheck {
                 code,
+                params,
                 culprit,
                 symbol_module,
                 source,
                 dump_file,
-                ..
+                live_dump,
             } => {
                 f.insert("bugcheck_code", format!("0x{code:x}"));
+                f.insert("bugcheck_param1", format!("0x{:x}", params[0].0));
+                f.insert("live_dump", live_dump.to_string());
                 f.insert(
                     "from_dump",
                     matches!(source, BugCheckSource::DumpFile).to_string(),
@@ -554,12 +607,29 @@ impl Incident {
                     f.insert("error_source", s.clone());
                 }
             }
-            IncidentKind::Wake { source, .. } => {
+            IncidentKind::Wake {
+                source,
+                wake_source_type,
+                wake_timer_owner,
+                ..
+            } => {
                 f.insert("wake_source", source.clone().unwrap_or_default());
+                if let Some(st) = wake_source_type {
+                    f.insert("wake_source_type", st.clone());
+                }
+                if let Some(ow) = wake_timer_owner {
+                    f.insert("wake_timer_owner", ow.clone());
+                }
             }
-            IncidentKind::DriverChange { device, driver, .. } => {
+            IncidentKind::DriverChange {
+                device,
+                driver,
+                success,
+                ..
+            } => {
                 f.insert("device", device.clone().unwrap_or_default());
                 f.insert("driver", driver.clone().unwrap_or_default());
+                f.insert("success", success.to_string());
             }
             IncidentKind::UpdateInstalled { title, success } => {
                 f.insert("title", title.clone());
@@ -570,6 +640,7 @@ impl Incident {
                 duration_secs,
                 drain_rate_percent_per_hour,
                 top_offender,
+                sleep_model,
             } => {
                 if let Some(v) = drips_percent {
                     f.insert("drips_percent", format!("{v:.1}"));
@@ -583,15 +654,30 @@ impl Incident {
                 if let Some(v) = top_offender {
                     f.insert("top_offender", v.clone());
                 }
+                f.insert(
+                    "sleep_model",
+                    serde_json::to_value(sleep_model)
+                        .ok()
+                        .and_then(|v| v.as_str().map(String::from))
+                        .unwrap_or_else(|| "unknown".into()),
+                );
             }
             IncidentKind::PowerRequest {
                 category,
                 requester_type,
                 name,
+                sleep_model,
             } => {
                 f.insert("category", category.clone());
                 f.insert("requester_type", requester_type.clone());
                 f.insert("name", name.clone());
+                f.insert(
+                    "sleep_model",
+                    serde_json::to_value(sleep_model)
+                        .ok()
+                        .and_then(|v| v.as_str().map(String::from))
+                        .unwrap_or_else(|| "unknown".into()),
+                );
             }
             IncidentKind::WakeTimer { owner, reason } => {
                 f.insert("owner", owner.clone());
@@ -631,8 +717,14 @@ pub struct CrashChain {
     pub anchor: usize,
     /// All crash markers that belong to this crash (41, 1001, 6008, dumps, fatal WHEA).
     pub markers: Vec<usize>,
-    /// Non-marker incidents in the precursor window (default 15 min).
+    /// Non-marker incidents in the precursor window (default 15 min, or 25 min with boot gap).
     pub precursors: Vec<usize>,
+    /// Exact precursor lookback window in minutes used for this chain.
+    #[serde(default)]
+    pub precursor_window_mins: i64,
+    /// Actual matched occurrence timestamp inside the precursor window for each precursor ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub precursor_hit_times: BTreeMap<usize, DateTime<Utc>>,
     /// Driver installs / updates in the look-back window (default 72 h).
     pub recent_driver_changes: Vec<usize>,
 }
@@ -706,6 +798,8 @@ pub struct DiagnosticBundle {
     pub dumps: Vec<DumpAnalysis>,
     pub wake: Option<WakeDiagnosis>,
     pub skipped: Vec<SkippedItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub fixes: Vec<FixAction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redaction: Option<RedactionAudit>,

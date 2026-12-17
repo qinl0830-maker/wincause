@@ -25,20 +25,32 @@ impl CommandLine {
         }
     }
 
-    /// Exactly what a user would type in `cmd.exe`, with Windows quoting and escaping.
+    /// Display command for human review (NOT executed by a shell; `diag-win` runs the
+    /// resolved System32 binary with discrete argv entries). Control characters are escaped
+    /// so untrusted names cannot spoof terminal output.
     pub fn display(&self) -> String {
         let mut s = self.program.clone();
         for a in &self.args {
             s.push(' ');
-            let needs_quote = a.is_empty()
-                || a.chars().any(|c| {
+            let sanitized: String = a
+                .chars()
+                .map(|c| {
+                    if c.is_control() {
+                        format!("\\x{:02x}", c as u32)
+                    } else {
+                        c.to_string()
+                    }
+                })
+                .collect();
+            let needs_quote = sanitized.is_empty()
+                || sanitized.chars().any(|c| {
                     c.is_whitespace()
                         || matches!(c, '&' | '|' | '<' | '>' | '(' | ')' | '^' | '%' | '"' | ';')
                 });
             if needs_quote {
                 s.push('"');
                 let mut backslashes = 0usize;
-                for c in a.chars() {
+                for c in sanitized.chars() {
                     if c == '\\' {
                         backslashes += 1;
                     } else if c == '"' {
@@ -60,10 +72,134 @@ impl CommandLine {
                 }
                 s.push('"');
             } else {
-                s.push_str(a);
+                s.push_str(&sanitized);
             }
         }
         s
+    }
+}
+
+/// Confirmed state of `HKLM\SYSTEM\CurrentControlSet\Control\CrashControl\CrashDumpEnabled`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum CrashDumpState {
+    /// Value exists as `REG_DWORD` with this numeric value.
+    Present { value: u32 },
+    /// Registry explicitly reported `ERROR_FILE_NOT_FOUND` (value absent).
+    Missing,
+    /// Reading failed (access denied, non-DWORD type, API error, or unknown offline).
+    Unknown {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+}
+
+/// Typed, auditable representation of a fix operation. Trusted execution and `--undo`
+/// derive exact commands and privilege requirements from this enum rather than executing
+/// raw command arrays from a journal file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum FixOperation {
+    EnableMinidump {
+        /// Confirmed pre-mutation `CrashDumpEnabled` DWORD (`None` ONLY when confirmed Missing).
+        previous: Option<u32>,
+        /// Unique backup `.reg` file inside the protected backup directory.
+        backup_file: String,
+    },
+    DisableDeviceWake {
+        /// Exact device name as returned by `powercfg /devicequery wake_armed`.
+        device: String,
+    },
+}
+
+impl FixOperation {
+    /// Every supported fix modifies machine-wide settings and requires administrator rights.
+    pub fn requires_admin(&self) -> bool {
+        true
+    }
+
+    /// Trusted backup commands to run before mutation.
+    pub fn backup_commands(&self) -> Vec<CommandLine> {
+        match self {
+            FixOperation::EnableMinidump { backup_file, .. } => vec![CommandLine::new(
+                "reg",
+                &["export", CRASH_CONTROL_KEY, backup_file, "/y"],
+            )],
+            FixOperation::DisableDeviceWake { .. } => Vec::new(),
+        }
+    }
+
+    /// Trusted forward mutation commands.
+    pub fn step_commands(&self) -> Vec<CommandLine> {
+        match self {
+            FixOperation::EnableMinidump { .. } => vec![CommandLine::new(
+                "reg",
+                &[
+                    "add",
+                    CRASH_CONTROL_KEY,
+                    "/v",
+                    "CrashDumpEnabled",
+                    "/t",
+                    "REG_DWORD",
+                    "/d",
+                    "3",
+                    "/f",
+                ],
+            )],
+            FixOperation::DisableDeviceWake { device } => {
+                vec![CommandLine::new(
+                    "powercfg",
+                    &["/devicedisablewake", device],
+                )]
+            }
+        }
+    }
+
+    /// Trusted inverse commands for `--undo`. Never includes `reg export` or `reg import`.
+    pub fn undo_commands(&self) -> Vec<CommandLine> {
+        match self {
+            FixOperation::EnableMinidump {
+                previous: Some(prev),
+                ..
+            } => vec![CommandLine::new(
+                "reg",
+                &[
+                    "add",
+                    CRASH_CONTROL_KEY,
+                    "/v",
+                    "CrashDumpEnabled",
+                    "/t",
+                    "REG_DWORD",
+                    "/d",
+                    &prev.to_string(),
+                    "/f",
+                ],
+            )],
+            FixOperation::EnableMinidump { previous: None, .. } => vec![CommandLine::new(
+                "reg",
+                &["delete", CRASH_CONTROL_KEY, "/v", "CrashDumpEnabled", "/f"],
+            )],
+            FixOperation::DisableDeviceWake { device } => {
+                vec![CommandLine::new("powercfg", &["/deviceenablewake", device])]
+            }
+        }
+    }
+
+    /// Human-readable description of the state change for interactive confirmation.
+    pub fn state_diff_summary(&self) -> (String, String) {
+        match self {
+            FixOperation::EnableMinidump { previous, .. } => {
+                let before = match previous {
+                    Some(v) => format!("CrashDumpEnabled = {v}"),
+                    None => "CrashDumpEnabled = <missing>".into(),
+                };
+                (before, "CrashDumpEnabled = 3 (small memory dump)".into())
+            }
+            FixOperation::DisableDeviceWake { device } => (
+                format!("wake_armed: \"{device}\" enabled"),
+                format!("wake_armed: \"{device}\" disabled"),
+            ),
+        }
     }
 }
 
@@ -73,6 +209,9 @@ pub struct FixAction {
     pub title: Text,
     pub why: Text,
     pub requires_admin: bool,
+    /// Typed operation used by `diag-win` to verify pre-state and synthesize undo commands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<FixOperation>,
     /// Commands that save the current state first.
     pub backup: Vec<CommandLine>,
     /// The change itself.
@@ -85,8 +224,10 @@ pub struct FixAction {
 /// What the fix generator needs to know about the machine.
 #[derive(Debug, Clone, Default)]
 pub struct FixContext {
-    /// `CrashDumpEnabled` value; `None` if unknown.
+    /// Legacy `CrashDumpEnabled` value; prefer `crash_dump_state` to distinguish Missing vs Error.
     pub crash_dump_enabled: Option<u32>,
+    /// Explicit registry state of `CrashDumpEnabled` (Present / Missing / Unknown).
+    pub crash_dump_state: Option<CrashDumpState>,
     pub minidump_count: Option<usize>,
     /// A bug check was seen (Event 41 with a code, 1001, or a dump).
     pub bugcheck_seen: bool,
@@ -95,6 +236,18 @@ pub struct FixContext {
     pub backup_dir: String,
     /// Timestamp string used in backup file names (deterministic in tests).
     pub stamp: String,
+}
+
+impl FixContext {
+    pub fn resolved_crash_dump_state(&self) -> CrashDumpState {
+        if let Some(st) = &self.crash_dump_state {
+            return st.clone();
+        }
+        match self.crash_dump_enabled {
+            Some(value) => CrashDumpState::Present { value },
+            None => CrashDumpState::Unknown { reason: None },
+        }
+    }
 }
 
 fn slug(s: &str) -> (String, bool) {
@@ -126,9 +279,51 @@ fn fnv1a_24(s: &str) -> u32 {
     h & 0x00ff_ffff
 }
 
+fn is_safe_reg_backup_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty()
+        || !trimmed.to_ascii_lowercase().ends_with(".reg")
+        || trimmed.contains("..")
+        || trimmed.starts_with(r"\\")
+        || trimmed.contains(['/', '*', '?', '"', '<', '>', '|'])
+    {
+        return false;
+    }
+    let file_name = trimmed.rsplit('\\').next().unwrap_or(trimmed);
+    let stem = file_name
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(file_name)
+        .to_ascii_uppercase();
+    !matches!(
+        stem.as_str(),
+        "" | "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 /// Validate that a [`CommandLine`] belongs strictly to wincause's safe fix/undo
-/// allow-list (both program name and argument shape). Prevents journal tampering
-/// from escalating privileges on `fix --undo`.
+/// allow-list (both program name and argument shape).
 pub fn validate_command(c: &CommandLine) -> Result<(), String> {
     if c.args.iter().any(|a| a.contains(['\0', '\r', '\n'])) {
         return Err("command argument contains illegal control characters".into());
@@ -158,7 +353,7 @@ pub fn validate_command(c: &CommandLine) -> Result<(), String> {
                         && key.eq_ignore_ascii_case(CRASH_CONTROL_KEY)
                         && force.eq_ignore_ascii_case("/y") =>
                 {
-                    if path.to_ascii_lowercase().ends_with(".reg") && !path.contains("..") {
+                    if is_safe_reg_backup_path(path) {
                         Ok(())
                     } else {
                         Err(format!("disallowed reg export target {path:?}"))
@@ -195,56 +390,73 @@ pub fn validate_command(c: &CommandLine) -> Result<(), String> {
     }
 }
 
+/// Stricter validator for `--undo` commands: forbids `reg export`, `reg import`,
+/// and forward-only mutations like `/devicedisablewake`.
+pub fn validate_undo_command(c: &CommandLine) -> Result<(), String> {
+    validate_command(c)?;
+    match c.program.to_ascii_lowercase().as_str() {
+        "powercfg" => {
+            if c.args[0].eq_ignore_ascii_case("/deviceenablewake") {
+                Ok(())
+            } else {
+                Err(format!(
+                    "disallowed powercfg switch on undo: {:?}",
+                    c.args[0]
+                ))
+            }
+        }
+        "reg" => {
+            let op = c.args.first().map(String::as_str).unwrap_or("");
+            if op.eq_ignore_ascii_case("add") || op.eq_ignore_ascii_case("delete") {
+                Ok(())
+            } else {
+                Err(format!("disallowed reg operation on undo: {op:?}"))
+            }
+        }
+        other => Err(format!("disallowed undo program {other:?}")),
+    }
+}
+
 /// Build the list of applicable fixes.
 pub fn suggest(ctx: &FixContext) -> Vec<FixAction> {
     let mut out = Vec::new();
 
-    let dumps_off = ctx.crash_dump_enabled == Some(0);
-    let crashes_without_dumps =
-        ctx.bugcheck_seen && ctx.minidump_count == Some(0) && ctx.crash_dump_enabled != Some(3);
-    if dumps_off || crashes_without_dumps {
+    // Only suggest enabling small memory dumps when CrashDumpEnabled is explicitly
+    // disabled (0), OR explicitly confirmed Missing (ERROR_FILE_NOT_FOUND) while a
+    // bug check occurred with 0 minidumps. Never downgrade existing Kernel (2), Complete (1),
+    // or Automatic (7) dump modes, and never suggest changes when the registry state is Unknown.
+    let dump_state = ctx.resolved_crash_dump_state();
+    let enable_prev = match dump_state {
+        CrashDumpState::Present { value: 0 } => Some(Some(0u32)),
+        CrashDumpState::Missing if ctx.bugcheck_seen && ctx.minidump_count == Some(0) => Some(None),
+        _ => None,
+    };
+
+    if let Some(previous) = enable_prev {
         let backup_file = format!(
             "{}\\CrashControl-{}.reg",
             ctx.backup_dir.trim_end_matches('\\'),
             ctx.stamp
         );
-        let undo = match ctx.crash_dump_enabled {
-            Some(prev) => vec![CommandLine::new(
-                "reg",
-                &[
-                    "add",
-                    CRASH_CONTROL_KEY,
-                    "/v",
-                    "CrashDumpEnabled",
-                    "/t",
-                    "REG_DWORD",
-                    "/d",
-                    &prev.to_string(),
-                    "/f",
-                ],
-            )],
-            // If CrashDumpEnabled was absent before the fix, delete only that value
-            // instead of `reg import` (which would not remove it and could clobber
-            // other CrashControl settings changed later).
-            None => vec![CommandLine::new(
-                "reg",
-                &["delete", CRASH_CONTROL_KEY, "/v", "CrashDumpEnabled", "/f"],
-            )],
+        let op = FixOperation::EnableMinidump {
+            previous,
+            backup_file,
         };
         out.push(FixAction {
             id: "enable-minidump".into(),
-            title: Text::new("Enable small memory dumps (256 KB minidumps)", "开启小内存转储（256 KB 小型转储）"),
+            title: Text::new(
+                "Enable small memory dumps (256 KB minidumps)",
+                "开启小内存转储（256 KB 小型转储）",
+            ),
             why: Text::new(
                 "Without a dump file the next blue screen cannot be traced to a driver.",
                 "没有转储文件，下次蓝屏就无法定位到具体驱动。",
             ),
-            requires_admin: true,
-            backup: vec![CommandLine::new("reg", &["export", CRASH_CONTROL_KEY, &backup_file, "/y"])],
-            steps: vec![CommandLine::new(
-                "reg",
-                &["add", CRASH_CONTROL_KEY, "/v", "CrashDumpEnabled", "/t", "REG_DWORD", "/d", "3", "/f"],
-            )],
-            undo,
+            requires_admin: op.requires_admin(),
+            backup: op.backup_commands(),
+            steps: op.step_commands(),
+            undo: op.undo_commands(),
+            operation: Some(op),
             notes: Text::new(
                 "Takes effect after a restart. Minidumps are written to %SystemRoot%\\Minidump and need a page file on the system drive.",
                 "重启后生效。小型转储写入 %SystemRoot%\\Minidump，需要系统盘上存在页面文件。",
@@ -254,6 +466,10 @@ pub fn suggest(ctx: &FixContext) -> Vec<FixAction> {
 
     let mut unique_devs: Vec<&String> = Vec::new();
     for dev in &ctx.wake_armed {
+        // Refuse to synthesize fixes from lossy/garbled device names (U+FFFD).
+        if dev.contains('\u{FFFD}') {
+            continue;
+        }
         if !unique_devs.iter().any(|d| d.as_str() == dev.as_str()) {
             unique_devs.push(dev);
         }
@@ -269,6 +485,9 @@ pub fn suggest(ctx: &FixContext) -> Vec<FixAction> {
         } else {
             format!("disable-wake-{base}")
         };
+        let op = FixOperation::DisableDeviceWake {
+            device: (*dev).clone(),
+        };
         out.push(FixAction {
             id,
             title: Text::new(
@@ -279,10 +498,11 @@ pub fn suggest(ctx: &FixContext) -> Vec<FixAction> {
                 "Devices allowed to wake the PC are a common cause of unexpected wake-ups.",
                 "被允许唤醒电脑的设备是意外唤醒的常见原因。",
             ),
-            requires_admin: true,
-            backup: Vec::new(),
-            steps: vec![CommandLine::new("powercfg", &["/devicedisablewake", dev])],
-            undo: vec![CommandLine::new("powercfg", &["/deviceenablewake", dev])],
+            requires_admin: op.requires_admin(),
+            backup: op.backup_commands(),
+            steps: op.step_commands(),
+            undo: op.undo_commands(),
+            operation: Some(op),
             notes: Text::new(
                 "The device keeps working normally; it just can no longer wake the computer.",
                 "设备本身可以正常使用，只是不能再唤醒电脑。",
