@@ -1,0 +1,65 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0-alpha.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build & publish Windows x64 single-file binary
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked --target x86_64-pc-windows-msvc
+
+      - name: Build static single-file wincause.exe
+        env:
+          RUSTFLAGS: -D warnings -C target-feature=+crt-static
+        run: cargo build --release --locked -p diag-cli --target x86_64-pc-windows-msvc
+
+      - name: Verify binary size, CRT independence, and checksum
+        shell: pwsh
+        run: |
+          $exe = "target/x86_64-pc-windows-msvc/release/wincause.exe"
+          if (-not (Test-Path $exe)) { throw "missing $exe" }
+          $mb = [math]::Round((Get-Item $exe).Length / 1MB, 2)
+          Write-Host "wincause.exe = $mb MB"
+          if ($mb -gt 15) { throw "wincause.exe is $mb MB (limit 15 MB)" }
+          $raw = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($exe))
+          if ($raw -match "VCRUNTIME140") { throw "wincause.exe imports VCRUNTIME140 (crt-static not applied)" }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item $exe dist/wincause-x86_64-pc-windows-msvc.exe
+          Copy-Item $exe dist/wincause.exe
+          $h1 = (Get-FileHash dist/wincause.exe -Algorithm SHA256).Hash.ToLower()
+          $h2 = (Get-FileHash dist/wincause-x86_64-pc-windows-msvc.exe -Algorithm SHA256).Hash.ToLower()
+          @(
+            "$h1  wincause.exe"
+            "$h2  wincause-x86_64-pc-windows-msvc.exe"
+          ) | Set-Content -Encoding ascii dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          prerelease: ${{ contains(inputs.tag || github.ref_name, '-') }}
+          generate_release_notes: true
+          files: |
+            dist/wincause.exe
+            dist/wincause-x86_64-pc-windows-msvc.exe
+            dist/SHA256SUMS.txt

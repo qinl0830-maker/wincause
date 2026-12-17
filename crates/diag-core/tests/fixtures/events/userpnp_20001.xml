@@ -1,0 +1,25 @@
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="Microsoft-Windows-UserPnp" Guid="{96f4a050-7e31-453c-88be-9634f4e02139}" />
+    <EventID Qualifiers="0">20001</EventID>
+    <Version>0</Version>
+    <Level>4</Level>
+    <Task>0</Task>
+    <Opcode>0</Opcode>
+    <Keywords>0x8000000000000000</Keywords>
+    <TimeCreated SystemTime="2026-12-14T20:00:00.0000000Z" />
+    <EventRecordID>50013</EventRecordID>
+    <Correlation />
+    <Execution ProcessID="4" ThreadID="8" />
+    <Channel>System</Channel>
+    <Computer>DESKTOP-7Q2M9XK</Computer>
+    <Security UserID="S-1-5-18" />
+  </System>
+  <EventData>
+    <Data Name="DeviceInstanceID">PCI\VEN_10DE&amp;DEV_2684&amp;SUBSYS_16F110DE&amp;REV_A1\4&amp;2c2b3a5d&amp;0&amp;0008</Data>
+    <Data Name="DriverName">oem45.inf</Data>
+    <Data Name="DriverVersion">32.0.15.6094</Data>
+    <Data Name="DriverProvider">NVIDIA</Data>
+    <Data Name="Status">0</Data>
+  </EventData>
+</Event>

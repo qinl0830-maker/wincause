@@ -1,0 +1,19 @@
+Collected on DESKTOP-7Q2M9XK by user jdoe (John.Doe@contoso.com)
+Profile: C:\Users\jdoe\AppData\Local\Temp\wincause.log
+JSON path: "C:\\Users\\jdoe\\Documents\\crash.dmp"
+Second profile: C:\Users\Jane Smith\Desktop\notes.txt
+OneDrive: C:\Users\jdoe\OneDrive - Contoso Ltd\Reports
+Share: \\FILESRV01\public\drivers and \\?\C:\Windows stays
+<Computer>DESKTOP-7Q2M9XK</Computer>
+LAN 192.168.1.23, gateway 192.168.1.1, CGNAT 100.72.4.9, public 203.0.113.77, loopback 127.0.0.1
+Version strings must survive: AppVersion 10.0.22631.4602, driver 32.0.15.6094, Version 1.2.3.4
+Subnet mask 255.255.255.0 stays.
+IPv6 fe80::1c2b:3d4e:5f60:7a8b%12 and 2001:db8:85a3::8a2e:370:7334, loopback ::1 stays
+Time 02:13:44 and C++ symbol nt!KiPageFault+0x3a and CDdb::Init stay
+MAC 3C-52-82-1A-2B-3C and a4:83:e7:0f:11:22
+SID S-1-5-21-3623811015-3361044348-30300820-1001 but S-1-5-18 stays
+Device USB\VID_046D&PID_C52B\5&1A2B3C4D&0&2 and USBSTOR\Disk&Ven_SanDisk&Prod_Ultra&Rev_1.00\4C530001230517118221&0
+SerialNumber: PF3A9XYZ and BIOS Serial Number = To be filled by O.E.M.
+GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789 and Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.abcdefghijkl
+Mail server smtp.corp.internal / printer hp-4th-floor.local
+Again jdoe and JDOE but not jdoework

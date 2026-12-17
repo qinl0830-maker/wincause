@@ -1,0 +1,37 @@
+*******************************************************************************
+*                                                                             *
+*                        Bugcheck Analysis                                    *
+*                                                                             *
+*******************************************************************************
+
+DRIVER_POWER_STATE_FAILURE (9f)
+A driver has failed to complete a power IRP within a specific time.
+Arguments:
+Arg1: 0000000000000003, A device object has been blocking an IRP for too long a time
+Arg2: ffffa50c3e1c2060, Physical Device Object of the stack
+Arg3: fffff80a3a4ff750, nt!TRIAGE_9F_POWER on Win7 and higher, otherwise the Functional Device Object of the stack
+Arg4: ffffa50c4a6b18a0, The blocked IRP
+
+BUGCHECK_CODE:  9f
+
+BUGCHECK_P1: 3
+
+PROCESS_NAME:  System
+
+IMAGE_NAME:  Netwtw10.sys
+
+MODULE_NAME: Netwtw10
+
+STACK_TEXT:  
+fffff80a`3a4ff718 fffff800`1d4a1c3e     : 00000000`0000009f 00000000`00000003 ffffa50c`3e1c2060 fffff80a`3a4ff750 : nt!KeBugCheckEx
+fffff80a`3a4ff720 fffff800`1d2c5a11     : ffffa50c`4a6b18a0 00000000`00000000 00000000`00000000 00000000`00000000 : nt!PopIrpWatchdogBugcheck+0x12e
+fffff80a`3a4ff7a0 fffff800`1d29b8f4     : 00000000`00000000 00000000`00000000 00000000`00000000 00000000`00000000 : nt!KiProcessExpiredTimerList+0x171
+
+SYMBOL_NAME:  ANALYSIS_INCONCLUSIVE
+
+FAILURE_BUCKET_ID:  0x9F_3_POWER_DOWN_Netwtw10_IMAGE_Netwtw10.sys
+
+FAILURE_ID_HASH:  {2a1b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d}
+
+Followup:     MachineOwner
+---------

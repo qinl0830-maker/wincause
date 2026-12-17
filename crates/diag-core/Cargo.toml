@@ -1,0 +1,22 @@
+[package]
+name = "diag-core"
+description = "Platform-independent core of wincause: kernel minidump parser, event correlation, rules, redaction"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[features]
+default = ["evtx"]
+evtx = ["dep:evtx"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+toml = "0.8"
+roxmltree = "0.20"
+regex = "1"
+evtx = { version = "0.17", optional = true, default-features = false }

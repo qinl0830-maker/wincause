@@ -1,0 +1,4 @@
+Timer set by [SERVICE] \Device\HarddiskVolume3\Windows\System32\svchost.exe (SystemEventsBroker) expires at 3:00:00 AM on 12/18/2026.
+  Reason: Windows will execute 'NT TASK\Microsoft\Windows\UpdateOrchestrator\Universal Orchestrator Start' scheduled task that requested waking the computer.
+
+Timer set by [PROCESS] \Device\HarddiskVolume3\Program Files\Backup\agent.exe expires at 1:30:00 AM on 12/18/2026.

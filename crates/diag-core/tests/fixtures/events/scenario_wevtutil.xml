@@ -1,0 +1,699 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="Microsoft-Windows-WindowsUpdateClient" Guid="{945a8954-c147-4acd-923f-40c45405a658}" />
+    <EventID Qualifiers="0">19</EventID>
+    <Version>0</Version>
+    <Level>4</Level>
+    <Task>0</Task>
+    <Opcode>0</Opcode>
+    <Keywords>0x8000000000000000</Keywords>
+    <TimeCreated SystemTime="2026-12-14T03:10:00.0000000Z" />
+    <EventRecordID>1</EventRecordID>
+    <Correlation />
+    <Execution ProcessID="4" ThreadID="8" />
+    <Channel>System</Channel>
+    <Computer>DESKTOP-7Q2M9XK</Computer>
+    <Security UserID="S-1-5-18" />
+  </System>
+  <EventData>
+    <Data Name="updateTitle">2026-12 Cumulative Update for Windows 11 Version 23H2 for x64-based Systems (KB5099999)</Data>
+    <Data Name="updateGuid">{0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d}</Data>
+    <Data Name="updateRevisionNumber">1</Data>
+  </EventData>
+</Event>
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="Microsoft-Windows-UserPnp" Guid="{96f4a050-7e31-453c-88be-9634f4e02139}" />
+    <EventID Qualifiers="0">20001</EventID>
+    <Version>0</Version>
+    <Level>4</Level>
+    <Task>0</Task>
+    <Opcode>0</Opcode>
+    <Keywords>0x8000000000000000</Keywords>
+    <TimeCreated SystemTime="2026-12-14T20:00:00.0000000Z" />
+    <EventRecordID>2</EventRecordID>
+    <Correlation />
+    <Execution ProcessID="4" ThreadID="8" />
+    <Channel>System</Channel>
+    <Computer>DESKTOP-7Q2M9XK</Computer>
+    <Security UserID="S-1-5-18" />
+  </System>
+  <EventData>
+    <Data Name="DeviceInstanceID">PCI\VEN_10DE&amp;DEV_2684&amp;SUBSYS_16F110DE&amp;REV_A1\4&amp;2c2b3a5d&amp;0&amp;0008</Data>
+    <Data Name="DriverName">oem45.inf</Data>
+    <Data Name="DriverVersion">32.0.15.6094</Data>
+    <Data Name="DriverProvider">NVIDIA</Data>
+    <Data Name="Status">0</Data>
+  </EventData>
+</Event>
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="Display" />
+    <EventID Qualifiers="0">4101</EventID>
+    <Version>0</Version>
+    <Level>3</Level>
+    <Task>0</Task>
+    <Opcode>0</Opcode>
+    <Keywords>0x8000000000000000</Keywords>
+    <TimeCreated SystemTime="2026-12-15T02:05:10.0000000Z" />
+    <EventRecordID>3</EventRecordID>
+    <Correlation />
+    <Execution ProcessID="4" ThreadID="8" />
+    <Channel>System</Channel>
+    <Computer>DESKTOP-7Q2M9XK</Computer>
+    <Security UserID="S-1-5-18" />
+  </System>
+  <EventData>
+    <Data>nvlddmkm</Data>
+    <Data></Data>
+  </EventData>
+</Event>
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="Display" />
+    <EventID Qualifiers="0">4101</EventID>
+    <Version>0</Version>
+    <Level>3</Level>
+    <Task>0</Task>
+    <Opcode>0</Opcode>
+    <Keywords>0x8000000000000000</Keywords>
+    <TimeCreated SystemTime="2026-12-15T02:07:44.0000000Z" />
+    <EventRecordID>4</EventRecordID>
+    <Correlation />
+    <Execution ProcessID="4" ThreadID="8" />
+    <Channel>System</Channel>
+    <Computer>DESKTOP-7Q2M9XK</Computer>
+    <Security UserID="S-1-5-18" />
+  </System>
+  <EventData>
+    <Data>nvlddmkm</Data>
+    <Data></Data>
+  </EventData>
+</Event>
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="Display" />
+    <EventID Qualifiers="0">4101</EventID>
+    <Version>0</Version>
+    <Level>3</Level>
+    <Task>0</Task>
+    <Opcode>0</Opcode>
+    <Keywords>0x8000000000000000</Keywords>
+    <TimeCreated SystemTime="2026-12-15T02:10:02.0000000Z" />
+    <EventRecordID>5</EventRecordID>
+    <Correlation />
+    <Execution ProcessID="4" ThreadID="8" />
+    <Channel>System</Channel>
+    <Computer>DESKTOP-7Q2M9XK</Computer>
+    <Security UserID="S-1-5-18" />
+  </System>
+  <EventData>
+    <Data>nvlddmkm</Data>
+    <Data></Data>
+  </EventData>
+</Event>
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="Application Error" />
+    <EventID Qualifiers="0">1000</EventID>
+    <Version>0</Version>
+    <Level>2</Level>
+    <Task>0</Task>
+    <Opcode>0</Opcode>
+    <Keywords>0x8000000000000000</Keywords>
+    <TimeCreated SystemTime="2026-12-15T02:11:30.0000000Z" />
+    <EventRecordID>6</EventRecordID>
+    <Correlation />
+    <Execution ProcessID="4" ThreadID="8" />
+    <Channel>Application</Channel>
+    <Computer>DESKTOP-7Q2M9XK</Computer>
+    <Security UserID="S-1-5-18" />
+  </System>
+  <EventData>
+    <Data Name="AppName">game.exe</Data>
+    <Data Name="AppVersion">1.4.2.0</Data>
+    <Data Name="AppTimeStamp">675a1b2c</Data>
+    <Data Name="ModuleName">nvwgf2umx.dll</Data>
+    <Data Name="ModuleVersion">32.0.15.6094</Data>
+    <Data Name="ModuleTimeStamp">6731f0a1</Data>
+    <Data Name="ExceptionCode">c0000005</Data>
+    <Data Name="FaultingOffset">0x00000000004a1f3c</Data>
+    <Data Name="ProcessId">0x2f14</Data>
+    <Data Name="ProcessCreationTime">0x1db4e9a2c3b1a00</Data>
+    <Data Name="AppPath">D:\Games\Game\game.exe</Data>
+    <Data Name="ModulePath">C:\WINDOWS\System32\DriverStore\FileRepository\nv_dispig.inf_amd64_1a2b3c4d5e6f7a8b\nvwgf2umx.dll</Data>
+    <Data Name="IntegratorReportId">6f1c2b3a-4d5e-4f60-8a9b-0c1d2e3f4a5b</Data>
+    <Data Name="PackageFullName"></Data>
+    <Data Name="PackageRelativeAppId"></Data>
+  </EventData>
+</Event>
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><Provider Name="X"/><EventID>oops</EventID></System></Event>
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="Windows Error Reporting" />
+    <EventID Qualifiers="0">1001</EventID>
+    <Version>0</Version>
+    <Level>4</Level>
+    <Task>0</Task>
+    <Opcode>0</Opcode>
+    <Keywords>0x8000000000000000</Keywords>
+    <TimeCreated SystemTime="2026-12-15T02:12:00.0000000Z" />
+    <EventRecordID>7</EventRecordID>
+    <Correlation />
+    <Execution ProcessID="4" ThreadID="8" />
+    <Channel>Application</Channel>
+    <Computer>DESKTOP-7Q2M9XK</Computer>
+    <Security UserID="S-1-5-18" />
+  </System>
+  <EventData>
+    <Data></Data>
+    <Data>0</Data>
+    <Data>LiveKernelEvent</Data>
+    <Data>Not available</Data>
+    <Data>0</Data>
+    <Data>141</Data>
+    <Data>10_0_22631</Data>
+    <Data></Data>
+    <Data></Data>
+    <Data></Data>
+    <Data></Data>
+    <Data></Data>
+    <Data></Data>
+    <Data></Data>
+    <Data></Data>
+    <Data>C:\WINDOWS\LiveKernelReports\WATCHDOG-20261215-0212.dmp</Data>
+    <Data>C:\ProgramData\Microsoft\Windows\WER\ReportArchive\Kernel_141_abc</Data>
+    <Data></Data>
+    <Data>8c1d2e3f-4a5b-4c6d-8e7f-90a1b2c3d4e5</Data>
+    <Data>268435456</Data>
+    <Data></Data>
+    <Data>0</Data>
+    <Data>0</Data>
+  </EventData>
+</Event>
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="Microsoft-Windows-Kernel-Power" Guid="{331c3b3a-2005-44c2-ac5e-77220c37d6b4}" />
+    <EventID Qualifiers="0">41</EventID>
+    <Version>0</Version>
+    <Level>1</Level>
+    <Task>0</Task>
+    <Opcode>0</Opcode>
+    <Keywords>0x8000000000000000</Keywords>
+    <TimeCreated SystemTime="2026-12-15T02:15:30.5000000Z" />
+    <EventRecordID>8</EventRecordID>
+    <Correlation />
+    <Execution ProcessID="4" ThreadID="8" />
+    <Channel>System</Channel>
+    <Computer>DESKTOP-7Q2M9XK</Computer>
+    <Security UserID="S-1-5-18" />
+  </System>
+  <EventData>
+    <Data Name="BugcheckCode">278</Data>
+    <Data Name="BugcheckParameter1">0xffffc30b4c5f2010</Data>
+    <Data Name="BugcheckParameter2">0xfffff80008123456</Data>
+    <Data Name="BugcheckParameter3">0xffffffffc000009a</Data>
+    <Data Name="BugcheckParameter4">0x4</Data>
+    <Data Name="SleepInProgress">0</Data>
+    <Data Name="PowerButtonTimestamp">0</Data>
+    <Data Name="BootAppStatus">0</Data>
+    <Data Name="Checkpoint">0</Data>
+    <Data Name="ConnectedStandbyInProgress">false</Data>
+    <Data Name="SystemSleepTransitionsToOn">0</Data>
+    <Data Name="CsEntryScenarioInstanceId">0</Data>
+    <Data Name="BugcheckInfoFromEFI">false</Data>
+    <Data Name="CheckpointStatus">0</Data>
+    <Data Name="CsEntryScenarioInstanceIdV2">0</Data>
+    <Data Name="LongPowerButtonPressDetected">false</Data>
+  </EventData>
+</Event>
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="EventLog" />
+    <EventID Qualifiers="0">6008</EventID>
+    <Version>0</Version>
+    <Level>2</Level>
+    <Task>0</Task>
+    <Opcode>0</Opcode>
+    <Keywords>0x8000000000000000</Keywords>
+    <TimeCreated SystemTime="2026-12-15T02:15:41.0000000Z" />
+    <EventRecordID>9</EventRecordID>
+    <Correlation />
+    <Execution ProcessID="4" ThreadID="8" />
+    <Channel>System</Channel>
+    <Computer>DESKTOP-7Q2M9XK</Computer>
+    <Security UserID="S-1-5-18" />
+  </System>
+  <EventData>
+    <Data>2:13:39 AM</Data>
+    <Data>12/15/2026</Data>
+    <Data></Data>
+    <Data></Data>
+    <Data>41211</Data>
+    <Data></Data>
+    <Data></Data>
+    <Data>E9070C00...</Data>
+  </EventData>
+</Event>
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="Microsoft-Windows-WER-SystemErrorReporting" Guid="{abce23e7-de45-4366-8631-84fa6c525952}" EventSourceName="BugCheck" />
+    <EventID Qualifiers="0">1001</EventID>
+    <Version>0</Version>
+    <Level>2</Level>
+    <Task>0</Task>
+    <Opcode>0</Opcode>
+    <Keywords>0x8000000000000000</Keywords>
+    <TimeCreated SystemTime="2026-12-15T02:16:10.0000000Z" />
+    <EventRecordID>10</EventRecordID>
+    <Correlation />
+    <Execution ProcessID="4" ThreadID="8" />
+    <Channel>System</Channel>
+    <Computer>DESKTOP-7Q2M9XK</Computer>
+    <Security UserID="S-1-5-18" />
+  </System>
+  <EventData>
+    <Data Name="param1">0x00000116 (0xffffc30b4c5f2010, 0xfffff80008123456, 0xffffffffc000009a, 0x0000000000000004)</Data>
+    <Data Name="param2">C:\WINDOWS\Minidump\121526-9171-01.dmp</Data>
+    <Data Name="param3">9d3c0e11-2b4a-4c5d-9e6f-7a8b9c0d1e2f</Data>
+  </EventData>
+</Event>
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="Microsoft-Windows-WHEA-Logger" Guid="{c26c4f3c-3f66-4e99-8f8a-39405cfed220}" />
+    <EventID Qualifiers="0">19</EventID>
+    <Version>0</Version>
+    <Level>3</Level>
+    <Task>0</Task>
+    <Opcode>0</Opcode>
+    <Keywords>0x8000000000000000</Keywords>
+    <TimeCreated SystemTime="2026-12-16T10:00:00.0000000Z" />
+    <EventRecordID>20</EventRecordID>
+    <Correlation />
+    <Execution ProcessID="4" ThreadID="8" />
+    <Channel>System</Channel>
+    <Computer>DESKTOP-7Q2M9XK</Computer>
+    <Security UserID="S-1-5-18" />
+  </System>
+  <EventData>
+    <Data Name="ErrorSource">6</Data>
+    <Data Name="ApicId">0</Data>
+    <Data Name="MCABank">0</Data>
+    <Data Name="MciStat">0x0</Data>
+    <Data Name="ErrorType">11</Data>
+    <Data Name="TransactionType">256</Data>
+    <Data Name="Participation">256</Data>
+    <Data Name="RequestType">256</Data>
+    <Data Name="MemorIO">256</Data>
+    <Data Name="MemHierarchyLvl">256</Data>
+    <Data Name="Timeout">256</Data>
+    <Data Name="OperationType">256</Data>
+    <Data Name="Channel">256</Data>
+    <Data Name="Length">928</Data>
+    <Data Name="RawData">435045521002</Data>
+  </EventData>
+</Event>
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="Microsoft-Windows-WHEA-Logger" Guid="{c26c4f3c-3f66-4e99-8f8a-39405cfed220}" />
+    <EventID Qualifiers="0">19</EventID>
+    <Version>0</Version>
+    <Level>3</Level>
+    <Task>0</Task>
+    <Opcode>0</Opcode>
+    <Keywords>0x8000000000000000</Keywords>
+    <TimeCreated SystemTime="2026-12-16T10:05:00.0000000Z" />
+    <EventRecordID>21</EventRecordID>
+    <Correlation />
+    <Execution ProcessID="4" ThreadID="8" />
+    <Channel>System</Channel>
+    <Computer>DESKTOP-7Q2M9XK</Computer>
+    <Security UserID="S-1-5-18" />
+  </System>
+  <EventData>
+    <Data Name="ErrorSource">6</Data>
+    <Data Name="ApicId">0</Data>
+    <Data Name="MCABank">0</Data>
+    <Data Name="MciStat">0x0</Data>
+    <Data Name="ErrorType">11</Data>
+    <Data Name="TransactionType">256</Data>
+    <Data Name="Participation">256</Data>
+    <Data Name="RequestType">256</Data>
+    <Data Name="MemorIO">256</Data>
+    <Data Name="MemHierarchyLvl">256</Data>
+    <Data Name="Timeout">256</Data>
+    <Data Name="OperationType">256</Data>
+    <Data Name="Channel">256</Data>
+    <Data Name="Length">928</Data>
+    <Data Name="RawData">435045521002</Data>
+  </EventData>
+</Event>
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="Microsoft-Windows-WHEA-Logger" Guid="{c26c4f3c-3f66-4e99-8f8a-39405cfed220}" />
+    <EventID Qualifiers="0">19</EventID>
+    <Version>0</Version>
+    <Level>3</Level>
+    <Task>0</Task>
+    <Opcode>0</Opcode>
+    <Keywords>0x8000000000000000</Keywords>
+    <TimeCreated SystemTime="2026-12-16T10:10:00.0000000Z" />
+    <EventRecordID>22</EventRecordID>
+    <Correlation />
+    <Execution ProcessID="4" ThreadID="8" />
+    <Channel>System</Channel>
+    <Computer>DESKTOP-7Q2M9XK</Computer>
+    <Security UserID="S-1-5-18" />
+  </System>
+  <EventData>
+    <Data Name="ErrorSource">6</Data>
+    <Data Name="ApicId">0</Data>
+    <Data Name="MCABank">0</Data>
+    <Data Name="MciStat">0x0</Data>
+    <Data Name="ErrorType">11</Data>
+    <Data Name="TransactionType">256</Data>
+    <Data Name="Participation">256</Data>
+    <Data Name="RequestType">256</Data>
+    <Data Name="MemorIO">256</Data>
+    <Data Name="MemHierarchyLvl">256</Data>
+    <Data Name="Timeout">256</Data>
+    <Data Name="OperationType">256</Data>
+    <Data Name="Channel">256</Data>
+    <Data Name="Length">928</Data>
+    <Data Name="RawData">435045521002</Data>
+  </EventData>
+</Event>
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="Microsoft-Windows-WHEA-Logger" Guid="{c26c4f3c-3f66-4e99-8f8a-39405cfed220}" />
+    <EventID Qualifiers="0">19</EventID>
+    <Version>0</Version>
+    <Level>3</Level>
+    <Task>0</Task>
+    <Opcode>0</Opcode>
+    <Keywords>0x8000000000000000</Keywords>
+    <TimeCreated SystemTime="2026-12-16T10:15:00.0000000Z" />
+    <EventRecordID>23</EventRecordID>
+    <Correlation />
+    <Execution ProcessID="4" ThreadID="8" />
+    <Channel>System</Channel>
+    <Computer>DESKTOP-7Q2M9XK</Computer>
+    <Security UserID="S-1-5-18" />
+  </System>
+  <EventData>
+    <Data Name="ErrorSource">6</Data>
+    <Data Name="ApicId">0</Data>
+    <Data Name="MCABank">0</Data>
+    <Data Name="MciStat">0x0</Data>
+    <Data Name="ErrorType">11</Data>
+    <Data Name="TransactionType">256</Data>
+    <Data Name="Participation">256</Data>
+    <Data Name="RequestType">256</Data>
+    <Data Name="MemorIO">256</Data>
+    <Data Name="MemHierarchyLvl">256</Data>
+    <Data Name="Timeout">256</Data>
+    <Data Name="OperationType">256</Data>
+    <Data Name="Channel">256</Data>
+    <Data Name="Length">928</Data>
+    <Data Name="RawData">435045521002</Data>
+  </EventData>
+</Event>
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="Microsoft-Windows-WHEA-Logger" Guid="{c26c4f3c-3f66-4e99-8f8a-39405cfed220}" />
+    <EventID Qualifiers="0">19</EventID>
+    <Version>0</Version>
+    <Level>3</Level>
+    <Task>0</Task>
+    <Opcode>0</Opcode>
+    <Keywords>0x8000000000000000</Keywords>
+    <TimeCreated SystemTime="2026-12-16T10:20:00.0000000Z" />
+    <EventRecordID>24</EventRecordID>
+    <Correlation />
+    <Execution ProcessID="4" ThreadID="8" />
+    <Channel>System</Channel>
+    <Computer>DESKTOP-7Q2M9XK</Computer>
+    <Security UserID="S-1-5-18" />
+  </System>
+  <EventData>
+    <Data Name="ErrorSource">6</Data>
+    <Data Name="ApicId">0</Data>
+    <Data Name="MCABank">0</Data>
+    <Data Name="MciStat">0x0</Data>
+    <Data Name="ErrorType">11</Data>
+    <Data Name="TransactionType">256</Data>
+    <Data Name="Participation">256</Data>
+    <Data Name="RequestType">256</Data>
+    <Data Name="MemorIO">256</Data>
+    <Data Name="MemHierarchyLvl">256</Data>
+    <Data Name="Timeout">256</Data>
+    <Data Name="OperationType">256</Data>
+    <Data Name="Channel">256</Data>
+    <Data Name="Length">928</Data>
+    <Data Name="RawData">435045521002</Data>
+  </EventData>
+</Event>
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="Microsoft-Windows-WHEA-Logger" Guid="{c26c4f3c-3f66-4e99-8f8a-39405cfed220}" />
+    <EventID Qualifiers="0">19</EventID>
+    <Version>0</Version>
+    <Level>3</Level>
+    <Task>0</Task>
+    <Opcode>0</Opcode>
+    <Keywords>0x8000000000000000</Keywords>
+    <TimeCreated SystemTime="2026-12-16T10:25:00.0000000Z" />
+    <EventRecordID>25</EventRecordID>
+    <Correlation />
+    <Execution ProcessID="4" ThreadID="8" />
+    <Channel>System</Channel>
+    <Computer>DESKTOP-7Q2M9XK</Computer>
+    <Security UserID="S-1-5-18" />
+  </System>
+  <EventData>
+    <Data Name="ErrorSource">6</Data>
+    <Data Name="ApicId">0</Data>
+    <Data Name="MCABank">0</Data>
+    <Data Name="MciStat">0x0</Data>
+    <Data Name="ErrorType">11</Data>
+    <Data Name="TransactionType">256</Data>
+    <Data Name="Participation">256</Data>
+    <Data Name="RequestType">256</Data>
+    <Data Name="MemorIO">256</Data>
+    <Data Name="MemHierarchyLvl">256</Data>
+    <Data Name="Timeout">256</Data>
+    <Data Name="OperationType">256</Data>
+    <Data Name="Channel">256</Data>
+    <Data Name="Length">928</Data>
+    <Data Name="RawData">435045521002</Data>
+  </EventData>
+</Event>
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="Microsoft-Windows-Kernel-Power" Guid="{331c3b3a-2005-44c2-ac5e-77220c37d6b4}" />
+    <EventID Qualifiers="0">506</EventID>
+    <Version>0</Version>
+    <Level>4</Level>
+    <Task>0</Task>
+    <Opcode>0</Opcode>
+    <Keywords>0x8000000000000000</Keywords>
+    <TimeCreated SystemTime="2026-12-16T22:30:11.0000000Z" />
+    <EventRecordID>30</EventRecordID>
+    <Correlation />
+    <Execution ProcessID="4" ThreadID="8" />
+    <Channel>System</Channel>
+    <Computer>DESKTOP-7Q2M9XK</Computer>
+    <Security UserID="S-1-5-18" />
+  </System>
+  <EventData>
+    <Data Name="Reason">12</Data>
+  </EventData>
+</Event>
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="Microsoft-Windows-Power-Troubleshooter" Guid="{cdc05e28-c449-49c6-b9d2-88cf761644df}" />
+    <EventID Qualifiers="0">1</EventID>
+    <Version>0</Version>
+    <Level>4</Level>
+    <Task>0</Task>
+    <Opcode>0</Opcode>
+    <Keywords>0x8000000000000000</Keywords>
+    <TimeCreated SystemTime="2026-12-16T22:50:15.0000000Z" />
+    <EventRecordID>31</EventRecordID>
+    <Correlation />
+    <Execution ProcessID="4" ThreadID="8" />
+    <Channel>System</Channel>
+    <Computer>DESKTOP-7Q2M9XK</Computer>
+    <Security UserID="S-1-5-18" />
+  </System>
+  <EventData>
+    <Data Name="SleepTime">2026-12-16T22:30:11.1234567Z</Data>
+    <Data Name="WakeTime">2026-12-16T22:50:15.0000000Z</Data>
+    <Data Name="SleepDuration">1204</Data>
+    <Data Name="WakeDuration">981</Data>
+    <Data Name="DriverInitDuration">512</Data>
+    <Data Name="BiosInitDuration">1033</Data>
+    <Data Name="HiberWriteDuration">0</Data>
+    <Data Name="HiberReadDuration">0</Data>
+    <Data Name="HiberPagesWritten">0</Data>
+    <Data Name="Attributes">2240</Data>
+    <Data Name="TargetState">4</Data>
+    <Data Name="EffectiveState">4</Data>
+    <Data Name="WakeSourceType">0</Data>
+    <Data Name="WakeSourceTextLength">28</Data>
+    <Data Name="WakeSourceText">Device -USB Composite Device</Data>
+    <Data Name="WakeTimerOwnerLength">0</Data>
+    <Data Name="WakeTimerContextLength">0</Data>
+    <Data Name="NoMultiStageResumeReason">0</Data>
+    <Data Name="WakeTimerOwner"></Data>
+    <Data Name="WakeTimerContext"></Data>
+  </EventData>
+</Event>
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="Microsoft-Windows-Kernel-Power" Guid="{331c3b3a-2005-44c2-ac5e-77220c37d6b4}" />
+    <EventID Qualifiers="0">507</EventID>
+    <Version>0</Version>
+    <Level>4</Level>
+    <Task>0</Task>
+    <Opcode>0</Opcode>
+    <Keywords>0x8000000000000000</Keywords>
+    <TimeCreated SystemTime="2026-12-16T22:50:15.5000000Z" />
+    <EventRecordID>32</EventRecordID>
+    <Correlation />
+    <Execution ProcessID="4" ThreadID="8" />
+    <Channel>System</Channel>
+    <Computer>DESKTOP-7Q2M9XK</Computer>
+    <Security UserID="S-1-5-18" />
+  </System>
+  <EventData>
+    <Data Name="Reason">31</Data>
+  </EventData>
+</Event>
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="Microsoft-Windows-Kernel-Power" Guid="{331c3b3a-2005-44c2-ac5e-77220c37d6b4}" />
+    <EventID Qualifiers="0">41</EventID>
+    <Version>0</Version>
+    <Level>1</Level>
+    <Task>0</Task>
+    <Opcode>0</Opcode>
+    <Keywords>0x8000000000000000</Keywords>
+    <TimeCreated SystemTime="2026-12-16T23:40:05.3311092Z" />
+    <EventRecordID>33</EventRecordID>
+    <Correlation />
+    <Execution ProcessID="4" ThreadID="8" />
+    <Channel>System</Channel>
+    <Computer>DESKTOP-7Q2M9XK</Computer>
+    <Security UserID="S-1-5-18" />
+  </System>
+  <EventData>
+    <Data Name="BugcheckCode">0</Data>
+    <Data Name="BugcheckParameter1">0x0</Data>
+    <Data Name="BugcheckParameter2">0x0</Data>
+    <Data Name="BugcheckParameter3">0x0</Data>
+    <Data Name="BugcheckParameter4">0x0</Data>
+    <Data Name="SleepInProgress">0</Data>
+    <Data Name="PowerButtonTimestamp">0</Data>
+    <Data Name="BootAppStatus">0</Data>
+    <Data Name="Checkpoint">0</Data>
+    <Data Name="ConnectedStandbyInProgress">false</Data>
+    <Data Name="SystemSleepTransitionsToOn">0</Data>
+    <Data Name="CsEntryScenarioInstanceId">0</Data>
+    <Data Name="BugcheckInfoFromEFI">false</Data>
+    <Data Name="CheckpointStatus">0</Data>
+    <Data Name="CsEntryScenarioInstanceIdV2">0</Data>
+    <Data Name="LongPowerButtonPressDetected">false</Data>
+  </EventData>
+</Event>
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="EventLog" />
+    <EventID Qualifiers="0">6008</EventID>
+    <Version>0</Version>
+    <Level>2</Level>
+    <Task>0</Task>
+    <Opcode>0</Opcode>
+    <Keywords>0x8000000000000000</Keywords>
+    <TimeCreated SystemTime="2026-12-16T23:40:06.0000000Z" />
+    <EventRecordID>34</EventRecordID>
+    <Correlation />
+    <Execution ProcessID="4" ThreadID="8" />
+    <Channel>System</Channel>
+    <Computer>DESKTOP-7Q2M9XK</Computer>
+    <Security UserID="S-1-5-18" />
+  </System>
+  <EventData>
+    <Data>2:13:39 AM</Data>
+    <Data>12/15/2026</Data>
+    <Data></Data>
+    <Data></Data>
+    <Data>41211</Data>
+    <Data></Data>
+    <Data></Data>
+    <Data>E9070C00...</Data>
+  </EventData>
+</Event>
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="Microsoft-Windows-Power-Troubleshooter" Guid="{cdc05e28-c449-49c6-b9d2-88cf761644df}" />
+    <EventID Qualifiers="0">1</EventID>
+    <Version>0</Version>
+    <Level>4</Level>
+    <Task>0</Task>
+    <Opcode>0</Opcode>
+    <Keywords>0x8000000000000000</Keywords>
+    <TimeCreated SystemTime="2026-12-17T03:12:44.0000000Z" />
+    <EventRecordID>35</EventRecordID>
+    <Correlation />
+    <Execution ProcessID="4" ThreadID="8" />
+    <Channel>System</Channel>
+    <Computer>DESKTOP-7Q2M9XK</Computer>
+    <Security UserID="S-1-5-18" />
+  </System>
+  <EventData>
+    <Data Name="SleepTime">2026-12-16T22:30:11.1234567Z</Data>
+    <Data Name="WakeTime">2026-12-17T03:12:44.0000000Z</Data>
+    <Data Name="SleepDuration">1204</Data>
+    <Data Name="WakeDuration">981</Data>
+    <Data Name="DriverInitDuration">512</Data>
+    <Data Name="BiosInitDuration">1033</Data>
+    <Data Name="HiberWriteDuration">0</Data>
+    <Data Name="HiberReadDuration">0</Data>
+    <Data Name="HiberPagesWritten">0</Data>
+    <Data Name="Attributes">2240</Data>
+    <Data Name="TargetState">4</Data>
+    <Data Name="EffectiveState">4</Data>
+    <Data Name="WakeSourceType">0</Data>
+    <Data Name="WakeSourceTextLength">7</Data>
+    <Data Name="WakeSourceText">Unknown</Data>
+    <Data Name="WakeTimerOwnerLength">0</Data>
+    <Data Name="WakeTimerContextLength">0</Data>
+    <Data Name="NoMultiStageResumeReason">0</Data>
+    <Data Name="WakeTimerOwner"></Data>
+    <Data Name="WakeTimerContext"></Data>
+  </EventData>
+</Event>
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="Display" />
+    <EventID Qualifiers="0">4101</EventID>
+    <Version>0</Version>
+    <Level>3</Level>
+    <Task>0</Task>
+    <Opcode>0</Opcode>
+    <Keywords>0x8000000000000000</Keywords>
+    <TimeCreated SystemTime="2026-12-01T10:00:00.0000000Z" />
+    <EventRecordID>36</EventRecordID>
+    <Correlation />
+    <Execution ProcessID="4" ThreadID="8" />
+    <Channel>System</Channel>
+    <Computer>DESKTOP-7Q2M9XK</Computer>
+    <Security UserID="S-1-5-18" />
+  </System>
+  <EventData>
+    <Data>nvlddmkm</Data>
+    <Data></Data>
+  </EventData>
+</Event>

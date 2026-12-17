@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<!-- Synthetic fixture modelled on the general structure of a powercfg /sleepstudy report.
+     NOT a real report: field names are assumptions and must be validated on real Windows 11 output. -->
+<html><head><meta charset="utf-8"><title>System Power Report</title>
+<script type="text/javascript">
+  // Report data
+  var LocalSprData = {
+ "SystemInformation": {
+  "ComputerName": "LAPTOP-8H3K2P1",
+  "OSBuild": "22631",
+  "Platform": "Modern Standby"
+ },
+ "Battery": {
+  "DesignCapacity": 57000,
+  "FullChargeCapacity": 52000
+ },
+ "ScenarioInstances": [
+  {
+   "Type": "Screen Off",
+   "StartTimeLocal": "2026-12-16T22:30:11",
+   "DurationSeconds": 3600,
+   "HwDripsPercent": 96.5,
+   "SwDripsPercent": 97.0,
+   "EnergyDrainMWh": -520,
+   "FullChargeCapacity": 52000,
+   "TopOffenders": [
+    {
+     "Name": "Wi-Fi adapter (Intel(R) Wi-Fi 6E AX211)",
+     "Type": "Device",
+     "ActivePercent": 2.1,
+     "ActiveTimeSeconds": 75
+    }
+   ]
+  },
+  {
+   "Type": "Screen Off",
+   "StartTimeLocal": "2026-12-16T23:45:00",
+   "DurationSeconds": 25200,
+   "HwDripsPercent": 31.0,
+   "SwDripsPercent": 34.5,
+   "EnergyDrainMWh": -9100,
+   "FullChargeCapacity": 52000,
+   "TopOffenders": [
+    {
+     "Name": "Microsoft Teams (ms-teams.exe)",
+     "Type": "Process",
+     "ActivePercent": 58.0,
+     "ActiveTimeSeconds": 14616
+    },
+    {
+     "Name": "Realtek USB GbE Family Controller",
+     "Type": "Device",
+     "ActivePercent": 41.0,
+     "ActiveTimeSeconds": 10332
+    },
+    {
+     "Name": "Wi-Fi adapter (Intel(R) Wi-Fi 6E AX211)",
+     "Type": "Device",
+     "ActivePercent": 12.0,
+     "ActiveTimeSeconds": 3024
+    }
+   ]
+  },
+  {
+   "Type": "Active",
+   "StartTimeLocal": "2026-12-17T07:00:00",
+   "DurationSeconds": 7200,
+   "EnergyDrainMWh": -15000
+  }
+ ]
+};
+  function render() { if (LocalSprData) { /* ... */ } }
+</script></head>
+<body><h1>System Power Report</h1><table class="session"><tr><td>Screen Off</td></tr></table></body></html>

@@ -1,0 +1,19 @@
+DISPLAY:
+None.
+
+SYSTEM:
+[DRIVER] Realtek High Definition Audio (HDAUDIO\FUNC_01&VEN_10EC&DEV_0295&SUBSYS_17AA3820&REV_1000\4&2c2b3a5d&0&0001)
+An audio stream is currently in use.
+
+AWAYMODE:
+None.
+
+EXECUTION:
+[PROCESS] \Device\HarddiskVolume3\Program Files\Mozilla Firefox\firefox.exe
+Playing audio
+
+PERFBOOST:
+None.
+
+ACTIVELOCKSCREEN:
+None.

@@ -1,0 +1,35 @@
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="Microsoft-Windows-WHEA-Logger" Guid="{c26c4f3c-3f66-4e99-8f8a-39405cfed220}" />
+    <EventID Qualifiers="0">19</EventID>
+    <Version>0</Version>
+    <Level>3</Level>
+    <Task>0</Task>
+    <Opcode>0</Opcode>
+    <Keywords>0x8000000000000000</Keywords>
+    <TimeCreated SystemTime="2026-12-16T10:00:00.0000000Z" />
+    <EventRecordID>50007</EventRecordID>
+    <Correlation />
+    <Execution ProcessID="4" ThreadID="8" />
+    <Channel>System</Channel>
+    <Computer>DESKTOP-7Q2M9XK</Computer>
+    <Security UserID="S-1-5-18" />
+  </System>
+  <EventData>
+    <Data Name="ErrorSource">6</Data>
+    <Data Name="ApicId">0</Data>
+    <Data Name="MCABank">0</Data>
+    <Data Name="MciStat">0x0</Data>
+    <Data Name="ErrorType">11</Data>
+    <Data Name="TransactionType">256</Data>
+    <Data Name="Participation">256</Data>
+    <Data Name="RequestType">256</Data>
+    <Data Name="MemorIO">256</Data>
+    <Data Name="MemHierarchyLvl">256</Data>
+    <Data Name="Timeout">256</Data>
+    <Data Name="OperationType">256</Data>
+    <Data Name="Channel">256</Data>
+    <Data Name="Length">928</Data>
+    <Data Name="RawData">435045521002</Data>
+  </EventData>
+</Event>

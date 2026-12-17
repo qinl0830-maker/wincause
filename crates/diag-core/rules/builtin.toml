@@ -1,0 +1,543 @@
+# wincause built-in knowledge base.
+#
+# Each [[rule]] matches ONE incident. See crates/diag-core/src/rules/mod.rs for the
+# condition language. Facts available per incident kind are listed in
+# Incident::facts() (model.rs). Text may use {fact} placeholders.
+#
+# Confidence guidance used in this file:
+#   high   – the record itself states the conclusion (rare: we prefer medium)
+#   medium – well-established interpretation, still needs confirmation
+#   low    – a lead worth checking
+# Offline dump-based findings are capped at medium by the engine.
+
+schema = 1
+
+# ---------------------------------------------------------------------------
+# Event ID 41 (Kernel-Power) — decode BugcheckCode instead of panicking about it
+# ---------------------------------------------------------------------------
+
+[[rule]]
+id = "kp41-no-bugcheck"
+kinds = ["kernel_power_41"]
+confidence = "medium"
+boost_if_related = ["whea"]
+when.facts = { interpretation = "^no_bugcheck_power_loss_or_hang$" }
+title.en = "Sudden restart with no blue screen: power or hard freeze, not a 'Kernel-Power' bug"
+title.zh = "无蓝屏的突然重启：断电或彻底死机，并不是“Kernel-Power”本身出错"
+explain.en = """Event 41 only records that Windows did not shut down cleanly. BugcheckCode = 0 means no blue screen was \
+recorded, so this event is the RESULT, not the cause. Typical causes: the power was cut (power strip, outage, loose cable), \
+the power supply could not handle a load spike (often while gaming), thermal protection, an unstable overclock / XMP / \
+undervolt, or a complete freeze after which the PC was switched off."""
+explain.zh = """事件 41 只表示 Windows 没有正常关机。BugcheckCode 为 0 说明没有记录到蓝屏，所以它是“结果”而不是“原因”。\
+常见原因：断电（插排、停电、线松）、电源扛不住瞬时负载（多见于玩游戏时）、过热保护、超频/XMP/降压不稳定，\
+或者系统彻底卡死后被断电。"""
+actions.en = [
+  "If it happens under load (games, rendering): watch CPU/GPU temperatures and power with a hardware monitor, and test with overclocks/XMP/undervolts disabled.",
+  "Check the power path: wall socket, power strip, PSU cables; on laptops try another charger and check battery health.",
+  "Update the BIOS/UEFI and chipset drivers from the PC or motherboard vendor.",
+  "If a crash chain lists GPU timeouts (TDR) or WHEA errors right before, follow those findings first.",
+]
+actions.zh = [
+  "如果是在高负载（游戏、渲染）时发生：用硬件监控软件观察 CPU/显卡温度和功耗，并关闭超频/XMP/降压后复测。",
+  "检查供电链路：墙插、插排、电源线；笔记本可换一个充电器并检查电池健康度。",
+  "到电脑或主板厂商官网更新 BIOS/UEFI 与芯片组驱动。",
+  "如果崩溃链里在此之前出现了显卡超时（TDR）或 WHEA 错误，请优先处理那些问题。",
+]
+
+[[rule]]
+id = "kp41-power-button"
+kinds = ["kernel_power_41"]
+confidence = "medium"
+when.facts = { interpretation = "^power_button_held$" }
+title.en = "Forced shutdown: the power button was held down"
+title.zh = "强制关机：检测到长按电源键"
+explain.en = "Windows recorded a power-button press before the unclean shutdown. The real problem is whatever made the PC freeze or go black; look at the incidents just before it (GPU timeouts, app hangs)."
+explain.zh = "Windows 在非正常关机前记录到了电源键按下。真正的问题是导致电脑卡死或黑屏的原因，请查看它之前的事件（显卡超时、程序无响应等）。"
+actions.en = ["Note what you were doing when it froze and check the crash chain's precursors.", "If the screen went black but sound continued, suspect the graphics driver first."]
+actions.zh = ["回忆卡死时正在做什么，并查看崩溃链中的前置事件。", "如果黑屏但声音还在，优先怀疑显卡驱动。"]
+
+[[rule]]
+id = "kp41-bugcheck-without-dump"
+kinds = ["kernel_power_41"]
+confidence = "medium"
+when.facts = { interpretation = "^bugcheck_recorded$" }
+when.related_none = ["dump_bug_check"]
+title.en = "A blue screen ({bugcheck_code}) happened but no dump was found for it"
+title.zh = "发生过蓝屏（{bugcheck_code}），但没有找到对应的转储文件"
+explain.en = "Event 41 carries the bug check code, so a blue screen did happen, but no matching dump file was analyzed. Without a dump the faulting driver cannot be identified."
+explain.zh = "事件 41 中带有蓝屏代码，说明确实发生过蓝屏，但没有分析到对应的转储文件。没有转储就无法定位出错的驱动。"
+actions.en = ["Run wincause as administrator so it can read C:\\Windows\\Minidump.", "Make sure small memory dumps are enabled (`wincause fix` offers a reversible fix) and that the page file is on C:."]
+actions.zh = ["以管理员身份运行 wincause，以便读取 C:\\Windows\\Minidump。", "确认已开启小内存转储（`wincause fix` 提供可撤销的修复），并且页面文件位于 C 盘。"]
+
+[[rule]]
+id = "kp41-during-sleep"
+kinds = ["kernel_power_41"]
+confidence = "medium"
+when.facts = { sleep_in_progress = "^[1-9]" }
+title.en = "The crash happened during a sleep / hibernate transition"
+title.zh = "崩溃发生在睡眠/休眠切换过程中"
+explain.en = "SleepInProgress is non-zero: the system was entering or leaving sleep when it died. That points at drivers or firmware that mishandle power transitions (graphics, Wi-Fi/Bluetooth, storage, USB, chipset)."
+explain.zh = "SleepInProgress 不为 0：系统在进入或退出睡眠时崩溃。这通常指向处理电源切换有问题的驱动或固件（显卡、无线网卡/蓝牙、存储、USB、芯片组）。"
+actions.en = ["Update chipset, graphics, Wi-Fi/Bluetooth and storage drivers from the PC vendor.", "Update the BIOS/UEFI.", "As a test, disable hibernation / fast startup and see if it stops."]
+actions.zh = ["从电脑厂商官网更新芯片组、显卡、无线网卡/蓝牙和存储驱动。", "更新 BIOS/UEFI。", "作为测试，可暂时关闭休眠/快速启动，观察是否不再发生。"]
+
+[[rule]]
+id = "kp41-during-modern-standby"
+kinds = ["kernel_power_41"]
+confidence = "medium"
+when.facts = { connected_standby_in_progress = "^true$", sleep_in_progress = "^0$" }
+title.en = "The crash happened during Modern Standby (Connected Standby)"
+title.zh = "崩溃发生在现代待机（连接待机）期间"
+explain.en = "ConnectedStandbyInProgress is true: the system crashed while in Modern Standby. Common culprits are Wi-Fi/Bluetooth, graphics, NVMe/storage or chipset drivers mishandling low-power idle transitions."
+explain.zh = "ConnectedStandbyInProgress 为 true：系统在现代待机期间崩溃。常见原因是无线网卡/蓝牙、显卡、NVMe/存储或芯片组驱动在低功耗空闲切换时异常。"
+actions.en = ["Update Wi-Fi/Bluetooth, graphics, chipset and storage drivers from the PC vendor.", "Update the BIOS/UEFI.", "Run `wincause wake` to inspect SleepStudy offenders."]
+actions.zh = ["从电脑厂商官网更新无线网卡/蓝牙、显卡、芯片组和存储驱动。", "更新 BIOS/UEFI。", "运行 `wincause wake` 查看 SleepStudy 中的异常组件。"]
+
+# ---------------------------------------------------------------------------
+# Blue screens (BugCheck event 1001 / dump files / Event 41 with a code)
+# ---------------------------------------------------------------------------
+
+[[rule]]
+id = "bsod-9f-blocked-irp"
+kinds = ["bug_check", "kernel_power_41"]
+confidence = "medium"
+boost_if_related = ["driver_change_72h", "sleep_enter", "modern_standby_enter", "wake"]
+when.bugcheck = [0x9F]
+when.param1 = [3]
+title.en = "A device driver did not finish a sleep/wake power change in time (0x9F)"
+title.zh = "某个设备驱动没能及时完成睡眠/唤醒的电源切换（0x9F）"
+explain.en = "DRIVER_POWER_STATE_FAILURE with parameter 1 = 3 means a device's power request (IRP) stayed blocked too long. Common offenders are Wi-Fi/Bluetooth, graphics, USB and storage drivers during sleep or resume. Symbol analysis (IMAGE_NAME) usually names the exact driver."
+explain.zh = "DRIVER_POWER_STATE_FAILURE 且参数 1 为 3，表示某个设备的电源请求（IRP）被阻塞太久。常见元凶是睡眠或唤醒时的无线网卡/蓝牙、显卡、USB 和存储驱动。符号分析（IMAGE_NAME）通常能直接指出具体驱动。"
+actions.en = ["Run `wincause bsod --symbols` to get the driver name from the debugger.", "Update or roll back recently changed drivers (see the crash chain).", "Update the BIOS and chipset drivers."]
+actions.zh = ["运行 `wincause bsod --symbols`，让调试器给出驱动名称。", "更新或回滚近期变更过的驱动（见崩溃链）。", "更新 BIOS 与芯片组驱动。"]
+references = ["https://learn.microsoft.com/windows-hardware/drivers/debugger/bug-check-0x9f--driver-power-state-failure"]
+
+[[rule]]
+id = "bsod-9f-pnp-timeout"
+kinds = ["bug_check", "kernel_power_41"]
+confidence = "medium"
+when.bugcheck = [0x9F]
+when.param1 = [4]
+title.en = "A power transition timed out waiting for device setup to finish (0x9F)"
+title.zh = "电源切换在等待设备初始化完成时超时（0x9F）"
+explain.en = "DRIVER_POWER_STATE_FAILURE with parameter 1 = 4: the power transition waited too long for the Plug and Play lock, usually because a driver hung while a device was being added, removed or reconfigured."
+explain.zh = "DRIVER_POWER_STATE_FAILURE 且参数 1 为 4：电源切换等待即插即用锁超时，通常是某个驱动在设备添加、移除或重新配置时卡住了。"
+actions.en = ["Unplug docks and USB hubs as a test.", "Update or roll back recently installed drivers.", "Run `wincause bsod --symbols` for the exact driver."]
+actions.zh = ["作为测试，拔掉扩展坞和 USB 集线器。", "更新或回滚近期安装的驱动。", "运行 `wincause bsod --symbols` 获取具体驱动。"]
+references = ["https://learn.microsoft.com/windows-hardware/drivers/debugger/bug-check-0x9f--driver-power-state-failure"]
+
+[[rule]]
+id = "bsod-9f-other"
+kinds = ["bug_check", "kernel_power_41"]
+fallback = true
+confidence = "low"
+when.bugcheck = [0x9F]
+title.en = "A driver failed a power state change (0x9F)"
+title.zh = "某个驱动的电源状态切换失败（0x9F）"
+explain.en = "DRIVER_POWER_STATE_FAILURE: a driver mishandled a sleep/wake power transition."
+explain.zh = "DRIVER_POWER_STATE_FAILURE：某个驱动没能正确处理睡眠/唤醒的电源切换。"
+actions.en = ["Run `wincause bsod --symbols`.", "Update chipset, graphics, network and storage drivers."]
+actions.zh = ["运行 `wincause bsod --symbols`。", "更新芯片组、显卡、网卡和存储驱动。"]
+
+[[rule]]
+id = "bsod-graphics"
+kinds = ["bug_check", "kernel_power_41"]
+confidence = "medium"
+boost_if_related = ["gpu_tdr", "driver_change_72h"]
+when.bugcheck = [0x116, 0x117, 0x119, 0x10E, 0x113, 0x141]
+title.en = "Graphics driver / GPU failure ({bugcheck_code})"
+title.zh = "显卡驱动/显卡故障（{bugcheck_code}）"
+explain.en = "These codes come from the graphics stack: the GPU stopped responding and could not be reset (0x116), recovered after a live timeout dump (0x117/0x141), or hit an internal display-driver error. dxgkrnl.sys is usually only the messenger; the vendor driver (nvlddmkm, amdkmdag, igdkmd64...) or the GPU itself is the usual suspect."
+explain.zh = "这类代码来自图形子系统：显卡停止响应且无法复位（0x116）、超时恢复并生成实时内核转储（0x117/0x141），或显示驱动发生内部错误。dxgkrnl.sys 通常只是“报信者”，真正的嫌疑通常是厂商驱动（nvlddmkm、amdkmdag、igdkmd64 等）或显卡本身。"
+actions.en = ["Clean-install the latest (or previous stable) GPU driver from the vendor.", "Remove GPU overclocks/undervolts and check GPU temperatures.", "Check the GPU power cables and PSU capacity."]
+actions.zh = ["从显卡厂商官网干净安装最新（或上一个稳定版）驱动。", "撤销显卡超频/降压，检查显卡温度。", "检查显卡供电线和电源额定功率。"]
+
+[[rule]]
+id = "bsod-irql"
+kinds = ["bug_check", "kernel_power_41"]
+confidence = "medium"
+boost_if_related = ["driver_change_72h"]
+when.bugcheck = [0xD1, 0x0A]
+title.en = "A driver touched memory it was not allowed to ({bugcheck_code})"
+title.zh = "某个驱动访问了不允许访问的内存（{bugcheck_code}）"
+explain.en = "IRQL_NOT_LESS_OR_EQUAL / DRIVER_IRQL_NOT_LESS_OR_EQUAL: a kernel driver accessed pageable or invalid memory at a high interrupt level. This is almost always a driver bug — network/Wi-Fi, VPN, antivirus, audio and RGB/monitoring tools are frequent offenders. Faulty RAM is a less common cause."
+explain.zh = "IRQL_NOT_LESS_OR_EQUAL / DRIVER_IRQL_NOT_LESS_OR_EQUAL：内核驱动在高中断级别访问了可分页或无效的内存。几乎总是驱动缺陷——网卡/无线网卡、VPN、杀毒软件、声卡以及灯效/监控工具是常见元凶；内存条故障较少见。"
+actions.en = ["Check the offline candidate module in the evidence and update or remove that software/driver.", "Run `wincause bsod --symbols` to confirm.", "If different modules show up each time, test the RAM (Windows Memory Diagnostic or MemTest86) and disable XMP."]
+actions.zh = ["查看证据中的离线候选模块，更新或卸载对应软件/驱动。", "运行 `wincause bsod --symbols` 进行确认。", "如果每次出现的模块都不同，请测试内存（Windows 内存诊断或 MemTest86）并关闭 XMP。"]
+
+[[rule]]
+id = "bsod-memory-corruption"
+kinds = ["bug_check", "kernel_power_41"]
+confidence = "low"
+when.bugcheck = [0x1A, 0x50, 0x19, 0xC2, 0xC5, 0x13A]
+title.en = "Memory corruption ({bugcheck_code}): faulty RAM or a misbehaving driver"
+title.zh = "内存损坏（{bugcheck_code}）：内存条故障或驱动行为异常"
+explain.en = "These codes mean kernel memory was found damaged or used incorrectly. Both bad RAM / unstable memory overclocks (XMP/EXPO) and buggy drivers cause them; varied codes across crashes lean towards hardware."
+explain.zh = "这些代码表示内核内存被发现已损坏或被错误使用。内存条故障/内存超频（XMP/EXPO）不稳定和驱动缺陷都会导致；如果多次崩溃代码各不相同，更偏向硬件问题。"
+actions.en = ["Disable XMP/EXPO and test RAM with MemTest86 or Windows Memory Diagnostic.", "Update or remove the offline candidate driver, if any.", "Run `wincause bsod --symbols`."]
+actions.zh = ["关闭 XMP/EXPO，用 MemTest86 或 Windows 内存诊断测试内存。", "如有离线候选驱动，更新或卸载它。", "运行 `wincause bsod --symbols`。"]
+
+[[rule]]
+id = "bsod-driver-memory-protection"
+kinds = ["bug_check", "kernel_power_41"]
+confidence = "medium"
+boost_if_related = ["driver_change_72h"]
+when.bugcheck = [0xBE, 0xFC]
+title.en = "A driver violated kernel memory protection ({bugcheck_code})"
+title.zh = "某个驱动违反了内核内存保护规则（{bugcheck_code}）"
+explain.en = "ATTEMPTED_WRITE_TO_READONLY_MEMORY (0xBE) and ATTEMPTED_EXECUTE_OF_NOEXECUTE_MEMORY (0xFC) are primarily caused by buggy kernel drivers (antivirus, anti-cheat, RGB/monitoring or outdated hardware drivers) writing to read-only pages or executing non-executable memory; faulty RAM is a secondary possibility."
+explain.zh = "ATTEMPTED_WRITE_TO_READONLY_MEMORY（0xBE）和 ATTEMPTED_EXECUTE_OF_NOEXECUTE_MEMORY（0xFC）主要由存在缺陷的内核驱动（杀毒、反作弊、灯效/监控或过旧硬件驱动）向只读内存写入或执行不可执行内存引起，内存故障为次要可能。"
+actions.en = ["Update or remove recently changed drivers or security/anti-cheat software.", "Run `wincause bsod --symbols` to identify the exact driver.", "If crashes continue with different modules, disable XMP/EXPO and test RAM."]
+actions.zh = ["更新或卸载近期变更的驱动或安全/反作弊软件。", "运行 `wincause bsod --symbols` 定位具体驱动。", "如果反复崩溃且涉及不同模块，再关闭 XMP/EXPO 并测试内存。"]
+
+[[rule]]
+id = "bsod-kernel-exception"
+kinds = ["bug_check", "kernel_power_41"]
+confidence = "medium"
+boost_if_related = ["driver_change_72h"]
+when.bugcheck = [0x3B, 0x7E, 0x1E, 0x7F]
+title.en = "Unhandled exception in kernel code ({bugcheck_code})"
+title.zh = "内核代码中出现未处理的异常（{bugcheck_code}）"
+explain.en = "A driver or kernel component hit an unhandled exception or unexpected CPU trap. For 0x3B/0x7E/0x1E, Parameter 2 holds the faulting instruction address which offline mode can map to a module; for 0x7F (trap) or ambiguous cases, use symbol mode to confirm."
+explain.zh = "某个驱动或内核组件触发了未处理异常或意外的 CPU 陷阱。对于 0x3B/0x7E/0x1E，参数 2 包含出错指令地址，离线可映射到模块；对于 0x7F（陷阱）或不明确的情况，请用符号模式确认。"
+actions.en = ["Update or remove the module named in the evidence.", "Run `wincause bsod --symbols`.", "Run `sfc /scannow` and `DISM /Online /Cleanup-Image /RestoreHealth` if only Microsoft modules appear."]
+actions.zh = ["更新或卸载证据中提到的模块。", "运行 `wincause bsod --symbols`。", "如果只出现微软模块，运行 `sfc /scannow` 与 `DISM /Online /Cleanup-Image /RestoreHealth`。"]
+
+[[rule]]
+id = "bsod-security-check"
+kinds = ["bug_check", "kernel_power_41"]
+confidence = "low"
+when.bugcheck = [0x139]
+title.en = "Kernel detected a corrupted data structure (0x139)"
+title.zh = "内核检测到数据结构被破坏（0x139）"
+explain.en = "KERNEL_SECURITY_CHECK_FAILURE: a kernel component found a corrupted list or buffer and stopped the system on purpose. Usually a driver bug; sometimes damaged system files or RAM."
+explain.zh = "KERNEL_SECURITY_CHECK_FAILURE：内核组件发现链表或缓冲区被破坏，主动停止系统。通常是驱动缺陷，有时是系统文件或内存损坏。"
+actions.en = ["Update recently changed drivers.", "Run `sfc /scannow` and DISM.", "Test RAM if it recurs with different modules."]
+actions.zh = ["更新近期变更过的驱动。", "运行 `sfc /scannow` 和 DISM。", "如果反复出现且模块不同，测试内存。"]
+
+[[rule]]
+id = "bsod-whea"
+kinds = ["bug_check", "kernel_power_41"]
+confidence = "medium"
+boost_if_related = ["whea"]
+when.bugcheck = [0x124]
+title.en = "Hardware error stopped the system (0x124 WHEA_UNCORRECTABLE_ERROR)"
+title.zh = "硬件错误导致系统停止（0x124 WHEA_UNCORRECTABLE_ERROR）"
+explain.en = "The CPU or chipset reported an error it could not correct. This is a hardware-level report: overclocking/undervolting, overheating, insufficient voltage, failing CPU/RAM/motherboard, or outdated BIOS/microcode."
+explain.zh = "CPU 或芯片组报告了无法纠正的错误，这是硬件层面的报告：超频/降压、过热、电压不足、CPU/内存/主板故障，或 BIOS/微码过旧。"
+actions.en = ["Reset BIOS settings to defaults (remove overclocks, undervolts, XMP).", "Update the BIOS.", "Check temperatures under load.", "If it continues at stock settings, contact the hardware vendor."]
+actions.zh = ["将 BIOS 恢复默认设置（撤销超频、降压、XMP）。", "更新 BIOS。", "检查高负载下的温度。", "如果默认设置下仍然发生，请联系硬件厂商。"]
+
+[[rule]]
+id = "bsod-clock-watchdog"
+kinds = ["bug_check", "kernel_power_41"]
+confidence = "medium"
+when.bugcheck = [0x101]
+title.en = "A CPU core stopped responding (0x101 CLOCK_WATCHDOG_TIMEOUT)"
+title.zh = "某个 CPU 核心停止响应（0x101 CLOCK_WATCHDOG_TIMEOUT）"
+explain.en = "One processor did not answer a clock interrupt in time. Most often caused by unstable CPU overclocks/undervolts, outdated BIOS/microcode, or a hardware fault."
+explain.zh = "某个处理器核心没有及时响应时钟中断。最常见原因是 CPU 超频/降压不稳定、BIOS/微码过旧或硬件故障。"
+actions.en = ["Remove CPU overclocks/undervolts.", "Update the BIOS.", "Check CPU temperatures."]
+actions.zh = ["撤销 CPU 超频/降压。", "更新 BIOS。", "检查 CPU 温度。"]
+
+[[rule]]
+id = "bsod-dpc-watchdog"
+kinds = ["bug_check", "kernel_power_41"]
+confidence = "medium"
+boost_if_related = ["driver_change_72h"]
+when.bugcheck = [0x133]
+title.en = "A driver held the CPU for too long (0x133 DPC_WATCHDOG_VIOLATION)"
+title.zh = "某个驱动占用 CPU 时间过长（0x133 DPC_WATCHDOG_VIOLATION）"
+explain.en = "A driver's deferred work ran far too long. Storage (SSD firmware/AHCI/RAID drivers), network and graphics drivers are common causes."
+explain.zh = "某个驱动的延迟过程调用运行时间过长。存储（SSD 固件/AHCI/RAID 驱动）、网卡和显卡驱动是常见原因。"
+actions.en = ["Update SSD firmware and storage controller drivers.", "Update network and graphics drivers.", "Run `wincause bsod --symbols`."]
+actions.zh = ["更新 SSD 固件和存储控制器驱动。", "更新网卡与显卡驱动。", "运行 `wincause bsod --symbols`。"]
+
+[[rule]]
+id = "bsod-critical-process"
+kinds = ["bug_check", "kernel_power_41"]
+confidence = "low"
+when.bugcheck = [0xEF]
+title.en = "A critical Windows process died (0xEF)"
+title.zh = "Windows 关键进程意外终止（0xEF）"
+explain.en = "A process Windows cannot live without terminated. Damaged system files, disk errors, or security software interfering are common causes."
+explain.zh = "Windows 必需的关键进程终止了。常见原因是系统文件损坏、磁盘错误或安全软件干扰。"
+actions.en = ["Run `sfc /scannow` and `DISM /Online /Cleanup-Image /RestoreHealth`.", "Check the disk with `chkdsk C: /scan` and the drive's SMART health.", "Temporarily uninstall third-party security software."]
+actions.zh = ["运行 `sfc /scannow` 与 `DISM /Online /Cleanup-Image /RestoreHealth`。", "用 `chkdsk C: /scan` 检查磁盘，并查看硬盘 SMART 健康状态。", "暂时卸载第三方安全软件测试。"]
+
+[[rule]]
+id = "bsod-storage"
+kinds = ["bug_check", "kernel_power_41"]
+confidence = "medium"
+when.bugcheck = [0x7A, 0x154, 0x24, 0x7B]
+title.en = "Storage problem ({bugcheck_code}): the disk or its driver failed"
+title.zh = "存储故障（{bugcheck_code}）：硬盘或其驱动出错"
+explain.en = "Windows could not read needed data from disk, or the file system / boot device failed. Check the drive's health, cables (desktops), SSD firmware and storage drivers."
+explain.zh = "Windows 无法从磁盘读取所需数据，或文件系统/启动设备出错。请检查硬盘健康状况、数据线（台式机）、SSD 固件和存储驱动。"
+actions.en = ["Check SMART health with the drive vendor's tool.", "Update SSD firmware.", "Run `chkdsk C: /scan`.", "Back up important data now."]
+actions.zh = ["用硬盘厂商工具查看 SMART 健康状态。", "更新 SSD 固件。", "运行 `chkdsk C: /scan`。", "立即备份重要数据。"]
+
+[[rule]]
+id = "bsod-generic"
+kinds = ["bug_check", "kernel_power_41"]
+fallback = true
+confidence = "low"
+when.facts = { bugcheck_code = "^0x[1-9a-f]" }
+title.en = "Blue screen {bugcheck_code}"
+title.zh = "蓝屏 {bugcheck_code}"
+explain.en = "No specific rule exists for this bug check code yet. The parameters and dump details are included in the report for further analysis."
+explain.zh = "知识库中暂时没有该蓝屏代码的专门规则。报告中已包含参数与转储细节，便于进一步分析。"
+actions.en = ["Run `wincause bsod --symbols`.", "Share the redacted bundle (`wincause export-ai`) with a forum or AI assistant."]
+actions.zh = ["运行 `wincause bsod --symbols`。", "将脱敏诊断包（`wincause export-ai`）发给论坛或 AI 助手。"]
+
+# ---------------------------------------------------------------------------
+# GPU timeouts and hardware errors
+# ---------------------------------------------------------------------------
+
+[[rule]]
+id = "tdr-repeated"
+kinds = ["gpu_tdr"]
+confidence = "medium"
+boost_if_related = ["driver_change_72h", "app_crash"]
+when.min_repeat = 3
+title.en = "The graphics driver {driver} keeps timing out and resetting (TDR)"
+title.zh = "显卡驱动 {driver} 反复超时并被重置（TDR）"
+explain.en = "Event 4101 means the GPU did not respond for about 2 seconds and Windows reset the driver (screen flicker or black screen, games crash). Repeated resets point to the GPU driver version, an unstable GPU overclock, overheating, or insufficient power."
+explain.zh = "事件 4101 表示显卡约 2 秒没有响应，Windows 重置了驱动（表现为闪屏、黑屏或游戏崩溃）。频繁重置通常指向显卡驱动版本、显卡超频不稳定、过热或供电不足。"
+actions.en = ["Clean-install a different GPU driver version (latest or previous stable).", "Remove GPU overclocks and test at stock clocks.", "Check GPU temperature and power cables."]
+actions.zh = ["干净安装另一个显卡驱动版本（最新版或上一个稳定版）。", "撤销显卡超频，用默认频率测试。", "检查显卡温度与供电线。"]
+
+[[rule]]
+id = "tdr-single"
+kinds = ["gpu_tdr"]
+fallback = true
+confidence = "low"
+title.en = "Graphics driver {driver} timed out once and recovered (TDR)"
+title.zh = "显卡驱动 {driver} 发生过一次超时并已恢复（TDR）"
+explain.en = "A single GPU timeout can be a one-off. If it repeats or lines up with game crashes, treat it as a GPU driver/stability issue."
+explain.zh = "单次显卡超时可能只是偶发。如果反复出现，或与游戏崩溃时间吻合，就应按显卡驱动/稳定性问题处理。"
+actions.en = ["Keep an eye on it; update the GPU driver if it repeats."]
+actions.zh = ["持续观察；如果再次出现，请更新显卡驱动。"]
+
+[[rule]]
+id = "wer-livekernel-gpu"
+kinds = ["wer_report"]
+confidence = "medium"
+when.facts = { event_name = "(?i)^LiveKernelEvent$", p1 = "(?i)^(141|117)$" }
+title.en = "GPU hang recorded by Windows Error Reporting (LiveKernelEvent {p1})"
+title.zh = "Windows 错误报告记录到显卡挂起（LiveKernelEvent {p1}）"
+explain.en = "LiveKernelEvent 141/117 is written when the GPU hung and was recovered without a blue screen. It confirms a graphics driver / GPU stability problem."
+explain.zh = "LiveKernelEvent 141/117 表示显卡挂起后在不蓝屏的情况下被恢复，可以佐证存在显卡驱动/显卡稳定性问题。"
+actions.en = ["See the TDR finding; try another GPU driver version and stock clocks."]
+actions.zh = ["参考 TDR 相关结论；尝试其他显卡驱动版本并恢复默认频率。"]
+
+[[rule]]
+id = "whea-fatal"
+kinds = ["whea"]
+confidence = "medium"
+when.facts = { fatal = "^true$" }
+title.en = "The hardware reported an uncorrected error (WHEA)"
+title.zh = "硬件报告了无法纠正的错误（WHEA）"
+explain.en = "WHEA-Logger recorded an error the hardware could not fix. This comes from the CPU, memory controller or PCIe devices and is not a software bug."
+explain.zh = "WHEA-Logger 记录到了硬件无法自行纠正的错误。它来自 CPU、内存控制器或 PCIe 设备，不是软件缺陷。"
+actions.en = ["Remove overclocks/undervolts and XMP; update the BIOS.", "Check temperatures and reseat GPU/NVMe drives (desktops)."]
+actions.zh = ["撤销超频/降压与 XMP，并更新 BIOS。", "检查温度；台式机可重新插拔显卡/NVMe 硬盘。"]
+
+[[rule]]
+id = "whea-corrected-repeated"
+kinds = ["whea"]
+confidence = "medium"
+when.facts = { fatal = "^false$" }
+when.min_repeat = 5
+title.en = "Many corrected hardware errors (WHEA) – hardware running on the edge"
+title.zh = "大量已纠正的硬件错误（WHEA）——硬件处于不稳定边缘"
+explain.en = "The hardware corrected these errors itself, but frequent repeats mean something is marginal: PCIe link (often a GPU or NVMe drive), CPU undervolt/overclock, or memory."
+explain.zh = "这些错误已被硬件自行纠正，但频繁出现说明有部件处于临界状态：PCIe 链路（常见于显卡或 NVMe 硬盘）、CPU 降压/超频或内存。"
+actions.en = ["Update the BIOS and chipset drivers.", "Remove undervolts/overclocks.", "Desktop: reseat the GPU/NVMe; try PCIe Gen 3 in the BIOS as a test."]
+actions.zh = ["更新 BIOS 与芯片组驱动。", "撤销降压/超频。", "台式机：重新插拔显卡/NVMe；可在 BIOS 中把 PCIe 改为 Gen 3 测试。"]
+
+[[rule]]
+id = "whea-corrected-single"
+kinds = ["whea"]
+fallback = true
+confidence = "low"
+title.en = "Occasional corrected hardware error (WHEA)"
+title.zh = "偶发的已纠正硬件错误（WHEA）"
+explain.en = "A few corrected errors are usually harmless. Watch whether they become frequent."
+explain.zh = "少量已纠正错误通常无害，留意是否变得频繁即可。"
+
+# ---------------------------------------------------------------------------
+# Application and game crashes (Event 1000)
+# ---------------------------------------------------------------------------
+
+[[rule]]
+id = "app-crash-gpu-driver"
+kinds = ["app_crash"]
+confidence = "medium"
+boost_if_related = ["gpu_tdr", "wer_report"]
+when.facts = { module = "(?i)^(nvwgf2umx|nvwgf2um|nvoglv64|nvd3dumx|nvcuda64|nvcuda|nvapi64|atidxx64|atiumd64|amdxx64|amdxc64|amdvlk64|igd10iumd64|igd12umd64|igdumdim64|igc64|ig9icd64|ig12icd64)\\.dll$" }
+title.en = "{app} crashed inside the graphics driver ({module})"
+title.zh = "{app} 在显卡驱动（{module}）内部崩溃"
+explain.en = "The faulting module belongs to the GPU vendor's user-mode driver. Typical causes: a driver bug with this game, an unstable GPU overclock, or a corrupted driver install."
+explain.zh = "出错模块属于显卡厂商的用户态驱动。常见原因：该驱动版本与游戏不兼容、显卡超频不稳定，或驱动安装损坏。"
+actions.en = ["Clean-install a different GPU driver version.", "Remove GPU overclocks.", "Verify the game files in the launcher."]
+actions.zh = ["干净安装另一个显卡驱动版本。", "撤销显卡超频。", "在游戏启动器中验证游戏文件完整性。"]
+
+[[rule]]
+id = "app-crash-overlay"
+kinds = ["app_crash"]
+confidence = "medium"
+when.facts = { module = "(?i)^(gameoverlayrenderer64|gameoverlayrenderer|discordhook64|rtsshooks64|overlay64|nvspcap64|graphics-hook64|obs-vulkan64|mshook64)\\.dll$" }
+title.en = "{app} crashed inside an overlay / capture hook ({module})"
+title.zh = "{app} 在悬浮窗/录屏注入模块（{module}）中崩溃"
+explain.en = "Overlays (Steam, Discord, RivaTuner, recording tools) inject code into games. When they crash, disabling the overlay usually fixes it."
+explain.zh = "悬浮窗（Steam、Discord、RivaTuner、录屏软件）会向游戏注入代码。它们崩溃时，关闭对应悬浮窗通常就能解决。"
+actions.en = ["Disable the overlay for this game and test again.", "Update the overlay/recording software."]
+actions.zh = ["对该游戏关闭对应悬浮窗后再测试。", "更新悬浮窗/录屏软件。"]
+
+[[rule]]
+id = "app-crash-heap"
+kinds = ["app_crash"]
+confidence = "medium"
+when.facts = { exception_code = "^c0000374$" }
+title.en = "{app} corrupted its own memory (heap corruption, 0xc0000374)"
+title.zh = "{app} 破坏了自身内存（堆损坏，0xc0000374）"
+explain.en = "Windows detected the program damaging its heap. It is usually a bug in the program or a plug-in/mod loaded into it; rarely unstable RAM."
+explain.zh = "Windows 检测到程序破坏了自身的堆内存，通常是程序本身或其加载的插件/模组的缺陷，偶尔是内存不稳定。"
+actions.en = ["Update the program; disable mods/plug-ins.", "If many different programs show this, test the RAM."]
+actions.zh = ["更新程序；禁用模组/插件。", "如果很多不同程序都出现，测试内存。"]
+
+[[rule]]
+id = "app-crash-failfast"
+kinds = ["app_crash"]
+confidence = "low"
+when.facts = { exception_code = "^c0000409$" }
+title.en = "{app} terminated itself after a security check (0xc0000409)"
+title.zh = "{app} 在安全检查失败后自行终止（0xc0000409）"
+explain.en = "0xc0000409 is used for stack buffer overruns and for deliberate 'fail fast' exits. It usually means a bug in the program or in code injected into it (overlays, mods, anti-cheat conflicts)."
+explain.zh = "0xc0000409 用于栈缓冲区溢出以及程序主动的“快速失败”退出，通常意味着程序本身或注入其中的代码（悬浮窗、模组、反作弊冲突）有缺陷。"
+actions.en = ["Update the program, disable overlays and mods, verify game files."]
+actions.zh = ["更新程序，关闭悬浮窗与模组，验证游戏文件。"]
+
+[[rule]]
+id = "app-crash-dotnet"
+kinds = ["app_crash"]
+confidence = "medium"
+when.facts = { exception_code = "^e0434352$" }
+title.en = "{app} hit an unhandled .NET exception"
+title.zh = "{app} 出现未处理的 .NET 异常"
+explain.en = "Exception 0xe0434352 is the CLR's code for a managed exception nobody caught. The Application log usually has a matching '.NET Runtime' event with the exception text."
+explain.zh = "异常 0xe0434352 是 .NET 运行时中未被捕获的托管异常。应用程序日志里通常有对应的“.NET Runtime”事件，包含异常详情。"
+actions.en = ["Repair/update the program and the .NET runtime it needs.", "Check the '.NET Runtime' event (Event Viewer → Application) for the message."]
+actions.zh = ["修复/更新该程序及其所需的 .NET 运行时。", "在事件查看器 → 应用程序中查看“.NET Runtime”事件的异常信息。"]
+
+[[rule]]
+id = "app-crash-generic"
+kinds = ["app_crash"]
+fallback = true
+confidence = "low"
+title.en = "{app} crashed in {module}"
+title.zh = "{app} 在 {module} 中崩溃"
+explain.en = "If the faulting module belongs to the program itself, update or reinstall it. If it is a Windows DLL (ntdll.dll, KERNELBASE.dll), the program usually passed bad data to Windows; the DLL is rarely the culprit."
+explain.zh = "如果出错模块属于程序自身，请更新或重装该程序。如果是 Windows 的 DLL（ntdll.dll、KERNELBASE.dll），通常是程序把错误数据传给了 Windows，DLL 本身很少是元凶。"
+actions.en = ["Update or reinstall the program; verify game files.", "Check whether crashes started after a driver or Windows update (see the timeline)."]
+actions.zh = ["更新或重装程序；验证游戏文件。", "对照时间轴，确认崩溃是否在某次驱动或系统更新后开始。"]
+
+# ---------------------------------------------------------------------------
+# Sleep, standby drain and wake (snapshot items from the wake analyzer)
+# ---------------------------------------------------------------------------
+
+[[rule]]
+id = "standby-low-drips"
+kinds = ["sleep_session"]
+confidence = "medium"
+when.num_lt = { drips_percent = 80.0 }
+title.en = "Standby is not reaching deep sleep (DRIPS {drips_percent}%)"
+title.zh = "待机时没有进入深度休眠（DRIPS {drips_percent}%）"
+explain.en = "On Modern Standby laptops the screen-off time should be spent mostly in the deepest idle state (DRIPS). A low percentage means some device, driver or app kept the system partly awake, which drains the battery and warms the laptop in the bag."
+explain.zh = "现代待机笔记本在熄屏期间，大部分时间应处于最深的空闲状态（DRIPS）。占比偏低说明有设备、驱动或程序让系统保持半唤醒，导致耗电并在包里发热。"
+actions.en = ["Check the top offenders listed in the wake section.", "Disable 'wake on' for network adapters you do not need.", "Update Wi-Fi, Bluetooth, chipset and graphics drivers.", "Consider hibernate for long bag time."]
+actions.zh = ["查看唤醒部分列出的主要元凶。", "对不需要的网卡关闭“允许唤醒”。", "更新无线网卡、蓝牙、芯片组与显卡驱动。", "长时间放包里时可改用休眠。"]
+
+[[rule]]
+id = "standby-high-drain"
+kinds = ["sleep_session"]
+confidence = "low"
+when.num_gt = { drain_rate_percent_per_hour = 3.0 }
+title.en = "Battery drains quickly in standby ({drain_rate_percent_per_hour}%/h)"
+title.zh = "待机耗电较快（每小时 {drain_rate_percent_per_hour}%）"
+explain.en = "More than roughly 3% per hour in standby is high for most laptops and usually goes together with low DRIPS residency."
+explain.zh = "对多数笔记本而言，待机每小时耗电超过约 3% 属于偏高，通常伴随深度休眠占比偏低。"
+actions.en = ["Follow the low-DRIPS advice; check SleepStudy offenders."]
+actions.zh = ["参考深度休眠占比偏低的建议，查看 SleepStudy 中的元凶。"]
+
+[[rule]]
+id = "power-request-keeps-awake"
+kinds = ["power_request"]
+confidence = "medium"
+when.facts = { category = "^(SYSTEM|EXECUTION|AWAYMODE)$" }
+title.en = "{name} is currently preventing sleep ({category} request)"
+title.zh = "{name} 正在阻止系统睡眠（{category} 请求）"
+explain.en = "Programs and drivers can ask Windows not to sleep (playing audio, downloading, keeping a remote session). While this request is active the PC will not sleep on its own."
+explain.zh = "程序和驱动可以请求 Windows 不要睡眠（如播放音频、下载、保持远程会话）。只要该请求存在，电脑就不会自动睡眠。"
+actions.en = ["Close the program or stop the audio stream; for drivers, check for stuck audio devices.", "Administrators can override a specific requester with `powercfg /requestsoverride`."]
+actions.zh = ["关闭对应程序或停止音频流；如果是驱动，检查是否有卡住的音频设备。", "管理员可以用 `powercfg /requestsoverride` 忽略特定请求者。"]
+
+[[rule]]
+id = "wake-timer-update"
+kinds = ["wake_timer"]
+confidence = "medium"
+when.facts = { reason = "(?i)(UpdateOrchestrator|Universal Orchestrator|Reboot|UpdateAssistant|MusNotification)" }
+title.en = "Windows Update is scheduled to wake the PC"
+title.zh = "Windows 更新计划任务会唤醒电脑"
+explain.en = "Windows Update maintenance tasks are allowed to wake the computer to install updates or restart. This is a common cause of 'my PC turned on at night'."
+explain.zh = "Windows 更新的维护任务被允许唤醒电脑来安装更新或重启，这是“电脑半夜自己开机”的常见原因。"
+actions.en = ["Set active hours in Windows Update.", "Disable 'Allow wake timers' in the power plan (Advanced settings → Sleep) if you do not want this."]
+actions.zh = ["在 Windows 更新中设置使用时段。", "如不需要，可在电源计划的高级设置 → 睡眠中禁用“允许使用唤醒定时器”。"]
+
+[[rule]]
+id = "wake-timer-generic"
+kinds = ["wake_timer"]
+fallback = true
+confidence = "low"
+title.en = "A wake timer is set by {owner}"
+title.zh = "存在唤醒定时器，设置者 {owner}"
+explain.en = "A program or scheduled task asked Windows to wake the computer at a specific time."
+explain.zh = "某个程序或计划任务请求 Windows 在指定时间唤醒电脑。"
+actions.en = ["If unwanted, disable 'Wake the computer to run this task' in Task Scheduler for that task, or disable wake timers in the power plan."]
+actions.zh = ["如不需要，在任务计划程序中取消该任务的“唤醒计算机运行此任务”，或在电源计划中禁用唤醒定时器。"]
+
+[[rule]]
+id = "wake-armed-input-or-network"
+kinds = ["wake_armed_device"]
+confidence = "low"
+when.facts = { device = "(?i)(mouse|keyboard|hid|ethernet|gbe|wi-?fi|wireless|wlan|network|realtek|killer|intel\\(r\\) .*connection|bluetooth|controller|鼠标|键盘|以太网|无线|网卡|网络|蓝牙|控制器)" }
+title.en = "{device} is allowed to wake the PC"
+title.zh = "{device} 被允许唤醒电脑"
+explain.en = "A bumped mouse, a sensitive keyboard or network traffic (Wake-on-LAN, magic packets) can wake the computer unexpectedly."
+explain.zh = "碰到鼠标、键盘过于灵敏或网络流量（网络唤醒、魔术包）都可能意外唤醒电脑。"
+actions.en = ["`wincause fix` can disable wake for this device after showing you the exact command (reversible)."]
+actions.zh = ["`wincause fix` 可在展示精确命令后禁用该设备的唤醒权限（可撤销）。"]
+
+[[rule]]
+id = "wake-source-device"
+kinds = ["wake"]
+confidence = "medium"
+when.facts = { wake_source = "(?i)(device|usb|hid|mouse|keyboard|network|ethernet|wi-?fi|bluetooth|设备|鼠标|键盘|网卡|以太网|无线|蓝牙|控制器)" }
+title.en = "Woken by a device: {wake_source}"
+title.zh = "被设备唤醒：{wake_source}"
+explain.en = "The wake event names a device as the wake source."
+explain.zh = "唤醒事件记录的唤醒源是一个设备。"
+actions.en = ["If unwanted, disable wake for that device (`wincause fix`)."]
+actions.zh = ["如不需要，可禁用该设备的唤醒权限（`wincause fix`）。"]
+
+[[rule]]
+id = "wake-source-unknown"
+kinds = ["wake"]
+fallback = true
+confidence = "low"
+when.facts = { wake_source = "(?i)^(|unknown|未知)$" }
+title.en = "Wake source not recorded"
+title.zh = "未记录唤醒源"
+explain.en = "Windows did not record what woke the PC. On Modern Standby devices this is common; use SleepStudy, wake timers and wake-armed devices instead."
+explain.zh = "Windows 没有记录唤醒源。这在现代待机设备上很常见，请结合 SleepStudy、唤醒定时器和可唤醒设备列表判断。"

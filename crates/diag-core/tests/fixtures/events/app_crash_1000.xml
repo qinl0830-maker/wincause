@@ -1,0 +1,35 @@
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="Application Error" />
+    <EventID Qualifiers="0">1000</EventID>
+    <Version>0</Version>
+    <Level>2</Level>
+    <Task>0</Task>
+    <Opcode>0</Opcode>
+    <Keywords>0x8000000000000000</Keywords>
+    <TimeCreated SystemTime="2026-12-15T02:11:30.0000000Z" />
+    <EventRecordID>50008</EventRecordID>
+    <Correlation />
+    <Execution ProcessID="4" ThreadID="8" />
+    <Channel>Application</Channel>
+    <Computer>DESKTOP-7Q2M9XK</Computer>
+    <Security UserID="S-1-5-18" />
+  </System>
+  <EventData>
+    <Data Name="AppName">game.exe</Data>
+    <Data Name="AppVersion">1.4.2.0</Data>
+    <Data Name="AppTimeStamp">675a1b2c</Data>
+    <Data Name="ModuleName">nvwgf2umx.dll</Data>
+    <Data Name="ModuleVersion">32.0.15.6094</Data>
+    <Data Name="ModuleTimeStamp">6731f0a1</Data>
+    <Data Name="ExceptionCode">c0000005</Data>
+    <Data Name="FaultingOffset">0x00000000004a1f3c</Data>
+    <Data Name="ProcessId">0x2f14</Data>
+    <Data Name="ProcessCreationTime">0x1db4e9a2c3b1a00</Data>
+    <Data Name="AppPath">D:\Games\Game\game.exe</Data>
+    <Data Name="ModulePath">C:\WINDOWS\System32\DriverStore\FileRepository\nv_dispig.inf_amd64_1a2b3c4d5e6f7a8b\nvwgf2umx.dll</Data>
+    <Data Name="IntegratorReportId">6f1c2b3a-4d5e-4f60-8a9b-0c1d2e3f4a5b</Data>
+    <Data Name="PackageFullName"></Data>
+    <Data Name="PackageRelativeAppId"></Data>
+  </EventData>
+</Event>

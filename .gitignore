@@ -1,0 +1,3 @@
+target/
+*.dmp.tmp
+wincause-report-*

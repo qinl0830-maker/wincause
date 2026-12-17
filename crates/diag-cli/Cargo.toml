@@ -1,0 +1,19 @@
+[package]
+name = "diag-cli"
+description = "wincause — one-shot crash, blue screen and wake diagnoser for Windows 10/11"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "wincause"
+path = "src/main.rs"
+
+[dependencies]
+diag-core.workspace = true
+diag-win.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+clap = { version = "4", features = ["derive"] }

@@ -1,0 +1,3 @@
+HID Keyboard Device
+HID-compliant mouse (001)
+Intel(R) Ethernet Connection (17) I219-V

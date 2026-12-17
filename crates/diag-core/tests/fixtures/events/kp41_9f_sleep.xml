@@ -1,0 +1,36 @@
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="Microsoft-Windows-Kernel-Power" Guid="{331c3b3a-2005-44c2-ac5e-77220c37d6b4}" />
+    <EventID Qualifiers="0">41</EventID>
+    <Version>0</Version>
+    <Level>1</Level>
+    <Task>0</Task>
+    <Opcode>0</Opcode>
+    <Keywords>0x8000000000000000</Keywords>
+    <TimeCreated SystemTime="2026-12-14T07:02:11.0000000Z" />
+    <EventRecordID>50004</EventRecordID>
+    <Correlation />
+    <Execution ProcessID="4" ThreadID="8" />
+    <Channel>System</Channel>
+    <Computer>DESKTOP-7Q2M9XK</Computer>
+    <Security UserID="S-1-5-18" />
+  </System>
+  <EventData>
+    <Data Name="BugcheckCode">159</Data>
+    <Data Name="BugcheckParameter1">0x3</Data>
+    <Data Name="BugcheckParameter2">0xffffa50c3e1c2060</Data>
+    <Data Name="BugcheckParameter3">0xfffff80a3a4ff750</Data>
+    <Data Name="BugcheckParameter4">0xffffa50c4a6b18a0</Data>
+    <Data Name="SleepInProgress">4</Data>
+    <Data Name="PowerButtonTimestamp">0</Data>
+    <Data Name="BootAppStatus">0</Data>
+    <Data Name="Checkpoint">0</Data>
+    <Data Name="ConnectedStandbyInProgress">false</Data>
+    <Data Name="SystemSleepTransitionsToOn">0</Data>
+    <Data Name="CsEntryScenarioInstanceId">0</Data>
+    <Data Name="BugcheckInfoFromEFI">false</Data>
+    <Data Name="CheckpointStatus">0</Data>
+    <Data Name="CsEntryScenarioInstanceIdV2">0</Data>
+    <Data Name="LongPowerButtonPressDetected">false</Data>
+  </EventData>
+</Event>

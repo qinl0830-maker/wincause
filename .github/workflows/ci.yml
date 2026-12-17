@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  linux:
+    name: Linux · fmt, clippy, tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: rustfmt
+        run: cargo fmt --all -- --check
+      - name: clippy (host)
+        run: cargo clippy --workspace --all-targets --locked
+      - name: tests
+        run: cargo test --workspace --locked
+      - name: tests without the evtx feature
+        run: cargo test -p diag-core --no-default-features --locked
+      - name: CLI smoke test on fixtures
+        run: |
+          F=crates/diag-core/tests/fixtures
+          cargo run -q --locked -p diag-cli -- --lang en scan --events-xml $F/events/scenario_wevtutil.xml \
+            --dump $F/dumps/valid_triage_0x116.dmp --now 2026-12-17T12:00:00Z > scan.txt
+          grep -q "VIDEO_TDR_FAILURE" scan.txt
+          cargo run -q --locked -p diag-cli -- --lang en export-ai --events-xml $F/events/scenario_wevtutil.xml \
+            --now 2026-12-17T12:00:00Z --out "$RUNNER_TEMP/bundle"
+          grep -q "residual self-check: passed" "$RUNNER_TEMP/bundle.md"
+
+  msrv:
+    name: MSRV 1.89 · check (Linux & Windows)
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89
+      - run: cargo check --workspace --all-targets --locked
+        env:
+          RUSTFLAGS: ""
+
+  windows:
+    name: Windows · x86_64-pc-windows-msvc release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: clippy (windows code paths)
+        run: cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc
+      - name: tests (also exercises diag-win on Windows)
+        run: cargo test --workspace --locked --target x86_64-pc-windows-msvc
+      - name: release build (static CRT, single file)
+        env:
+          RUSTFLAGS: -D warnings -C target-feature=+crt-static
+        run: cargo build --release --locked -p diag-cli --target x86_64-pc-windows-msvc
+      - name: single-file size check
+        shell: pwsh
+        run: |
+          $exe = "target/x86_64-pc-windows-msvc/release/wincause.exe"
+          if (-not (Test-Path $exe)) { throw "missing $exe" }
+          $mb = [math]::Round((Get-Item $exe).Length / 1MB, 2)
+          Write-Host "wincause.exe = $mb MB"
+          "wincause.exe: **$mb MB**" >> $env:GITHUB_STEP_SUMMARY
+          if ($mb -gt 15) { throw "wincause.exe is $mb MB (limit 15 MB)" }
+          # Must not import the VC++ redistributable (import names are plain ASCII in the PE).
+          $raw = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($exe))
+          if ($raw -match "VCRUNTIME140") { throw "wincause.exe imports VCRUNTIME140 (crt-static not applied)" }
+      - name: live smoke run on the runner (read-only commands only)
+        shell: pwsh
+        run: |
+          ./target/x86_64-pc-windows-msvc/release/wincause.exe --version
+          ./target/x86_64-pc-windows-msvc/release/wincause.exe --lang en scan --days 2 --timeline 5
+          ./target/x86_64-pc-windows-msvc/release/wincause.exe --lang en wake --days 2
+          ./target/x86_64-pc-windows-msvc/release/wincause.exe fix
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wincause-x86_64-pc-windows-msvc
+          path: target/x86_64-pc-windows-msvc/release/wincause.exe
